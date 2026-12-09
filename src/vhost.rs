@@ -340,6 +340,7 @@ pub fn caddyfile(sites: &[Site], c: &GenCtx) -> String {
 {bind}	http_port {http}
 	https_port {https}
 	auto_https off
+	persist_config off
 	storage file_system "{data}"
 	import "{etc}/frankenphp/global.caddy"
 }}

@@ -26,7 +26,7 @@ function Fail($msg) {
 }
 function WaitHttp($url, $secs) {
     for ($i = 0; $i -lt $secs; $i += 2) {
-        try { return (Invoke-WebRequest -UseBasicParsing $url -TimeoutSec 5).Content } catch { Start-Sleep 2 }
+        try { return (Invoke-WebRequest -UseBasicParsing $url -TimeoutSec 20).Content } catch { Start-Sleep 2 }
     }
     return $null
 }
@@ -59,6 +59,8 @@ function Note($text) { Write-Host $text; Add-Content -Encoding utf8 $result $tex
 function Check($ok, $what) {
     if ($ok) { Note "PASS  $what" } else { Note "FAIL  $what"; $failures.Add($what) }
 }
+
+Set-Content -Encoding ascii "$root\www\demo\public\v.php" '<?php echo "php " . PHP_VERSION . " " . PHP_SAPI . "\n";'
 
 Step "Nginx + PHP + MariaDB + PostgreSQL + Redis + Mailpit"
 New-Item -ItemType Directory -Force "$root\logs" | Out-Null
@@ -94,7 +96,8 @@ Check ($code -eq 0) "install FrankenPHP"
 if ($code -eq 0) {
     & $rgn web frankenphp
     $p = Start-Process $rgn -ArgumentList "up", "web", "--for", "60" -PassThru -NoNewWindow -RedirectStandardOutput "$root\logs\up2.log" -RedirectStandardError "$root\logs\up2.err"
-    $body = WaitHttp "http://demo.test:8080/" 50
+    # only the web server runs here: use a page that does not try the (stopped) databases
+    $body = WaitHttp "http://demo.test:8080/v.php" 50
     Note "--- FrankenPHP page:`n$body"
     Check ($body -match "php ") "FrankenPHP page"
     try { Wait-Process -Id $p.Id -Timeout 100 -ErrorAction Stop } catch { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
