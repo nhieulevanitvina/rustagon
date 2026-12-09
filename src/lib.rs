@@ -4,11 +4,11 @@
 //! ```text
 //! C:\rustagon\
 //!   rustagon.exe, rgn.exe, rustagon.toml, catalog.toml
-//!   bin\<kind>\<version>\     (php, nginx, apache, frankenphp, mariadb, ...)
+//!   bin\<kind>\<version>\     (php, nginx, frankenphp, mariadb, ...)
 //!   bin\shims\                (php.cmd, composer.cmd, node.cmd ... - add to PATH)
-//!   etc\                      (generated config: nginx, apache, caddy, ssl, apps)
+//!   etc\                      (generated config: nginx, caddy, mariadb, redis, ssl, apps)
 //!   www\                      (each sub folder = one site  <name>.test)
-//!   data\                     (MariaDB/MySQL/PostgreSQL/Redis/Mailpit data)
+//!   data\                     (MariaDB/PostgreSQL/Redis/Mailpit data)
 //!   logs\, tmp\
 //! ```
 

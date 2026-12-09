@@ -13,17 +13,17 @@ A local PHP development environment for **Windows**, written in **Rust**: a Lara
 | Laragon | Rustagon |
 |---|---|
 | Start All / Stop All, tray icon | Yes (the close button hides to the tray) |
-| Apache / Nginx | Apache (Apache Lounge) / Nginx, **plus FrankenPHP** (Caddy + embedded PHP, worker mode) |
-| Switch PHP versions | PHP 8.1 - 8.5 (NTS x64), several versions side by side |
+| Web server | Nginx (any PHP version via php-cgi) **or FrankenPHP** (Caddy + embedded PHP, worker mode) |
+| Switch PHP versions | Any PHP version side by side (4 newest in the quick list, others via *Add your own version*) |
 | PHP extensions on/off | Checkboxes in the PHP tab |
-| MySQL / MariaDB | Data folder initialized automatically, user `root` with empty password (configurable) |
+| Databases | MariaDB + PostgreSQL (side by side); data folders initialized automatically |
 | PostgreSQL, Redis | Yes (enable in Settings) |
 | Mail catcher | Mailpit (`php.ini` SMTP points to Mailpit automatically) |
 | Auto Virtual Hosts `*.test` | Each folder in `www\` becomes `<name>.test`; `public\` is detected |
 | Automatic SSL | Private Root CA + one certificate for every domain, re-issued when sites change |
 | Hosts file | Updated automatically (UAC prompt when admin rights are needed) |
 | Quick App | Laravel, **Laravel + Filament**, WordPress, Symfony, Blank (creates DB + vhost) |
-| Terminal with tools on PATH | Windows Terminal/cmd with php, composer, node, mysql, git |
+| Terminal with tools on PATH | Windows Terminal/cmd with php, composer, go, node, mariadb/psql clients, git |
 | Add to system PATH | Through `bin\shims` (php.cmd, composer.cmd...), always pointing at the selected version |
 | - | **Go**: toolchain from go.dev + Go apps served at `https://<name>.test` (reverse proxy, auto `go run`) |
 | HeidiSQL | Available in Packages; the Database button opens Adminer when HeidiSQL is missing |
@@ -38,13 +38,15 @@ A local PHP development environment for **Windows**, written in **Rust**: a Lara
 ## Install
 
 **Installer:** run `Rustagon-Setup-x.y.z.exe`. It installs Rustagon into `C:\Rustagon` (change it to e.g.
-`D:\Rustagon`) and the Microsoft Visual C++ Runtime if missing (PHP and Apache need it). Nothing else is
-installed by default: the starter pack, Go and *Add to PATH* are optional ticks.
+`D:\Rustagon`) and the Microsoft Visual C++ Runtime if missing (PHP needs it). Nothing else is
+installed by default: the starter pack, Go and *Add to PATH* are optional ticks, and the VC++ Runtime is unticked
+when a recent one is already present. Rustagon itself never installs anything you did not pick (no automatic
+Composer / CA bundle downloads).
 
 **Portable:** unzip anywhere and run `rustagon.exe`. Make sure the VC++ Runtime is installed:
 https://aka.ms/vc14/vc_redist.x64.exe
 
-**Everything is portable.** Every package (PHP, Nginx, Apache, FrankenPHP, MariaDB, MySQL, PostgreSQL, Redis,
+**Everything is portable.** Every package (PHP, Nginx, FrankenPHP, MariaDB, PostgreSQL, Redis,
 Mailpit, Node, Go...) is an official zip extracted into `bin\<kind>\<kind>-<version>`. No Windows services,
 no MSI installers, no registry entries; data lives in `data\`. Uninstalling a version just deletes its folder.
 
@@ -55,37 +57,38 @@ Stop Laragon/XAMPP before you Start, or ports 80/443/3306 will be busy.
 
 ## How it works: you decide what runs
 
-1. **Packages tab:** install exactly what you want: a web server (Nginx, Apache or FrankenPHP), one or more PHP
-   versions, MariaDB and/or MySQL and/or PostgreSQL, Redis, Mailpit... Installed versions are listed at the top
+1. **Packages tab:** install exactly what you want: a web server (Nginx or FrankenPHP), one or more PHP
+   versions, MariaDB and/or PostgreSQL, Redis, Mailpit... Installed versions are listed at the top
    with **Use** (make active) and **Uninstall** (refused while the service is running).
 2. **Dashboard:** every installed service gets a row with its version picker, port, Start/Stop/Restart and a
    gear menu with its config files and logs.
    - the web row has a picker for the server type (only installed ones) and a PHP row under it
    - **Auto** = started by *Start All*; untick what you only start by hand
-   - MariaDB (3306), MySQL (3307) and PostgreSQL (5432) can all run at the same time
+   - MariaDB (3306) and PostgreSQL (5432) can run at the same time
    - a red dot means the service stopped unexpectedly; hover it for the last log lines
 3. Services listen on **127.0.0.1 only** (no Windows Firewall prompts). Tick *Settings > Listen on LAN* to reach
    your sites from a phone or another PC.
 
 ## Versions & Quick add
 
-Built-in packages (Packages tab, or `rgn list`): PHP 8.1-8.5, Nginx stable/mainline, Apache, FrankenPHP,
-MariaDB 10.11/11.4/11.8, MySQL 8.0/8.4, **PostgreSQL 14, 15, 16, 17, 18, 19** (EDB zip binaries, latest patch
+Quick lists (Packages tab, or `rgn list`), refreshed from the official sources at start: PHP (4 newest branches),
+Nginx stable/mainline, FrankenPHP (3 recent releases, with their embedded PHP), MariaDB 10.11/11.4/11.8, Redis (2 recent), Go and Node.js LTS (2 each), **PostgreSQL 16, 17, 18, 19** (EDB zip binaries, latest patch
 release is looked up when you click Install), Redis, Mailpit, Node.js LTS, Go, Git, HeidiSQL, Composer, Adminer.
 Several versions of the same thing can be installed side by side; pick the active one in the dropdown.
 
-**Quick add** (like Laragon's *Quick add*): Packages > Quick add, or
+**Add your own version** (like Laragon): Packages > *Add your own version*: choose **what** it is (php, nginx,
+mariadb, postgresql...) and a **folder**, a **.zip** or a download URL > *Add*. It is copied to
+`bin\<what>\<folder name>` and keeps its own name, e.g. `bin\php\php-8.3.37-Win32-vs16-x64`. Copying a folder into
+`bin\<what>\` yourself works too. Command line:
 
 ```text
-rgn add postgresql 19.0 https://get.enterprisedb.com/postgresql/postgresql-19.0-3-windows-x64-binaries.zip --save
-rgn add php 7.4.33 https://windows.php.net/downloads/releases/archives/php-7.4.33-nts-Win32-vc15-x64.zip --save
-rgn add mysql 9.5.0 D:\Downloads\mysql-9.5.0-winx64.zip
-rgn add nodejs 20.18.0 D:\portable\node-v20.18.0-win-x64        # a folder works too
+rgn add php D:\Downloads\php-8.3.37-Win32-vs16-x64
+rgn add postgresql https://get.enterprisedb.com/postgresql/postgresql-19.0-3-windows-x64-binaries.zip --save
 ```
 
-It installs into `bin\<kind>\<kind>-<version>`; `--save` remembers the URL in `catalog.toml` so it shows up in
-the Packages list. You can also just copy a folder into `bin\<kind>\` yourself. Any other kind you add
-(e.g. `bin\deno\deno-2.1\`) is put on the Terminal PATH automatically.
+New PHP branches (e.g. **PHP 8.6**) are picked up automatically from php.net's release list when Rustagon starts,
+so they appear under *Available* without a Rustagon update. PHP 8.6 builds use VS18 and need the latest
+Visual C++ Runtime (https://aka.ms/vc14/vc_redist.x64.exe, version 14.50 or newer).
 
 PostgreSQL keeps one data folder per major version (`data\postgresql-17`, `data\postgresql-19`...), because data
 files are not compatible between majors. Use `pg_dump` / `pg_upgrade` to move data.
@@ -99,10 +102,9 @@ Rustagon only regenerates files under `etc\<server>\rustagon\` (read-only for yo
 | Service | Your files |
 |---|---|
 | Nginx | `etc\nginx\http.conf` (inside `http {}`), `etc\nginx\sites\*.conf` (your vhosts) |
-| Apache | `etc\apache\httpd.conf` (global settings, extra modules), `etc\apache\sites\*.conf` |
 | FrankenPHP | `etc\frankenphp\global.caddy` (global options), `etc\frankenphp\sites\*.caddy` |
 | PHP | `bin\php\<version>\php.ini` (only machine paths are refreshed; add `; rustagon:manual` to stop even that) |
-| MariaDB / MySQL | `etc\mariadb\my.ini` / `etc\mysql\my.ini` (port/datadir/basedir come from Rustagon; data in `data\mariadb`, `data\mysql`) |
+| MariaDB | `etc\mariadb\my.ini` (port/datadir/basedir come from Rustagon; data in `data\mariadb`) |
 | PostgreSQL | `data\postgresql-<major>\postgresql.conf`, `pg_hba.conf` |
 | Redis | `etc\redis\redis.conf` (port/dir come from Rustagon) |
 | Go / app sites | `www\<site>\.rustagon.toml` |
@@ -117,7 +119,7 @@ APP_ENV = "local"
 [extra_args]                  # extra command-line arguments per service
 redis   = ["--maxmemory", "512mb"]
 mailpit = ["--max", "5000"]
-# keys: web, php-cgi, mariadb, mysql, postgres, redis, mailpit
+# keys: web, php-cgi, mariadb, postgres, redis, mailpit
 
 [[process]]                   # background processes, shown as "Processes" on the Dashboard
 name = "queue"
@@ -142,7 +144,7 @@ Auto vhosts are optional per folder. For a folder you want to manage yourself, e
    auto    = false                                   # Rustagon does not generate a vhost for this folder
    domains = ["myshop.local", "www.myshop.local"]    # added to the hosts file and the SSL certificate
    ```
-2. Write your vhost in `etc\nginx\sites\myshop.conf` (or `etc\apache\sites\`, `etc\frankenphp\sites\`).
+2. Write your vhost in `etc\nginx\sites\myshop.conf` (or `etc\frankenphp\sites\*.caddy`).
    Use `fastcgi_pass php_upstream;` for PHP with Nginx; the certificate is `etc\ssl\rustagon.crt` / `rustagon.key`.
 3. Click **Reload**.
 
@@ -168,7 +170,7 @@ What still touches Windows, and how to avoid it:
 - **Root CA** in your user certificate store: only if you click *Trust Root CA* (remove it with `certmgr.msc`)
 - **User PATH**: only if you tick it in the installer / click *Add to PATH*. Skip it and use the Terminal button
 - **Start with Windows**: only if enabled
-- **Visual C++ Runtime**: system-wide, required by PHP/Apache
+- **Visual C++ Runtime**: system-wide, required by PHP
 - Installer: an uninstall entry in Apps & Features. For zero registry use the portable zip instead
 
 Install to `D:\Rustagon` by changing the folder in the installer (or unzip the portable build there).
@@ -193,8 +195,8 @@ Push the repo to GitHub. `.github/workflows/build.yml` builds on `windows-latest
 - **New site:** create `C:\Rustagon\www\erp`, click **Reload**, open `https://erp.test`
 - **Quick App:** go to the Sites tab, pick *Laravel + Filament*, type `erp`, click **Create**. Rustagon runs composer, creates database `erp`, edits `.env`, runs migrations, and sets up the vhost and SSL
 - **Switch PHP:** pick a version in the PHP dropdown, then click **Reload**
-- **Switch web server:** Settings > Nginx / Apache / FrankenPHP > Save > Start
-- **Custom config:** `etc\nginx\custom\*.conf`, `etc\apache\custom\*.conf`, `etc\frankenphp\custom\*.caddy` (generated files are overwritten)
+- **Switch web server:** Dashboard > web row > Nginx / FrankenPHP
+- **Custom config:** `etc\nginx\sites\*.conf`, `etc\frankenphp\sites\*.caddy` (see Configuration)
 
 ### `rgn` CLI
 ```text
@@ -203,12 +205,12 @@ rgn install php-8.3 frankenphp go redis nodejs-lts heidisql git
 rgn add postgresql 19.0 <url-or-zip-or-folder> --save   # Quick add
 rgn remove php php-8.3.29       # uninstall a version
 rgn use php php-8.3.29          # select the active version
-rgn web nginx|apache|frankenphp # choose the web server
-rgn auto mysql on|off           # include a service in Start All
+rgn web nginx|frankenphp       # choose the web server
+rgn auto redis on|off           # include a service in Start All
 rgn up                          # Start All in the foreground (Ctrl+C stops everything)
 rgn up web mariadb postgres     # only some services
-rgn db mariadb shop             # create a database (also: mysql, postgres)
-rgn new filament erp --db postgres   # Quick App (db: auto, mariadb, mysql, postgres, none)
+rgn db mariadb shop             # create a database (or: postgres)
+rgn new filament erp --db postgres   # Quick App (db: auto, mariadb, postgres, none)
 rgn new go hello                # Go app -> https://hello.test
 rgn ext on redis                # enable a PHP extension
 rgn status | rgn sync | rgn config web | rgn eject <site> | rgn trust-ca | rgn path-add
@@ -216,8 +218,10 @@ rgn status | rgn sync | rgn config web | rgn eject <site> | rgn trust-ca | rgn p
 
 ## FrankenPHP
 
-FrankenPHP runs natively on Windows since v1.12 and ships its own PHP (the release zip
-`frankenphp-windows-x86_64.zip`), so no php-cgi is needed and the PHP row disappears when it is the web server. Rustagon writes `etc\frankenphp\Caddyfile` with `php_server` for each site; its `php.ini` lives in the FrankenPHP folder (open it from the PHP tab).
+FrankenPHP runs natively on Windows since v1.12 (release zip `frankenphp-windows-x86_64.zip`). PHP is compiled
+into `frankenphp.exe`, so **each FrankenPHP release comes with one PHP version** (shown on the Dashboard, e.g.
+"PHP 8.6.0 (built into FrankenPHP)"; the Packages list shows it per release when the release notes say).
+For another embedded PHP version install another FrankenPHP release; for any other PHP version use Nginx.
 
 For **worker mode** (Laravel Octane, Symfony Runtime) add your own site in `etc\frankenphp\custom\octane.caddy`:
 ```caddy
@@ -236,7 +240,7 @@ Install **Go** from the Packages tab (or `rgn install go`, or the installer opti
 **Go apps as sites:** a folder in `www\` that has a `go.mod` (and no `index.php`) is a Go app:
 - Rustagon runs `go run .` in that folder (the **Apps (Go)** row on the Dashboard; Start All includes it)
 - the app gets its port in the `PORT` environment variable (8100, 8101, ... ; first port is in Settings)
-- `https://<name>.test` is reverse-proxied to it by Nginx / Apache / FrankenPHP, with SSL and WebSockets
+- `https://<name>.test` is reverse-proxied to it by Nginx / FrankenPHP, with SSL and WebSockets
 - output goes to `logs\app-<name>.log` (the log button in the Sites tab)
 
 Your app must listen on `PORT`:
@@ -253,15 +257,28 @@ port = 8200      # fixed port instead of the automatic one
 ```
 The same file works for any other app server (e.g. `cmd = "npm run start"` for Node), and `root = "dist"` sets a custom document root for PHP/static sites.
 
+## Laravel / Filament
+
+Quick App (Sites tab or `rgn new laravel|filament <name> --db postgres|mariadb`) creates the project, the database
+and the vhost, and fills `.env`:
+- `DB_*` for the chosen database (PostgreSQL user `postgres`, MariaDB user `root`, no password)
+- Mailpit installed: `MAIL_*` point to it (http://localhost:8025 shows the mails)
+- Redis installed: `composer require predis/predis`, `REDIS_CLIENT=predis`, and cache, sessions and queues on Redis.
+  predis is a pure-PHP client, so it works with every PHP version (the phpredis DLL is not needed).
+
+OPcache is on by default (tab PHP has a switch); code changes are still picked up immediately.
+
 ## Recommended extras
 
-1. **Microsoft Visual C++ Runtime x64**: required by PHP and Apache. The installer handles it.
+1. **Microsoft Visual C++ Runtime x64**: required by PHP. The installer handles it.
 2. **Exclude `C:\Rustagon` from Windows Defender**. This makes composer, npm and PHP much faster:
    `Add-MpPreference -ExclusionPath "C:\Rustagon"` (admin PowerShell)
 3. **Git for Windows** (or MinGit from the Packages tab)
 4. **Node.js LTS** (Packages tab) for Vite/Tailwind in Laravel/Filament
 5. **Windows Terminal**: the Terminal button uses it when present
-6. **HeidiSQL or DBeaver** for databases (HeidiSQL is in the Packages tab)
+6. **HeidiSQL or DBeaver** for databases (HeidiSQL is in the Packages tab). For PostgreSQL, HeidiSQL needs
+   `libpq.dll` in its folder: Rustagon copies it from your installed PostgreSQL automatically; then pick
+   **libpq.dll** in HeidiSQL's *Library* drop-down.
 7. **Xdebug**: download the matching `php_xdebug.dll` (NTS, x64) from xdebug.org, copy it to `bin\php\<version>\ext\`, then add `zend_extension=xdebug` and `xdebug.mode=debug` to php.ini
 
 ## Folder layout
@@ -270,9 +287,9 @@ The same file works for any other app server (e.g. `cmd = "npm run start"` for N
 C:\Rustagon\
   rustagon.exe  rgn.exe  rustagon.toml (settings)  catalog.toml (package catalog)
   bin\php\php-8.4.x\  bin\nginx\nginx-1.x\  bin\go\go-1.x\  bin\mariadb\...  bin\shims\
-  etc\nginx|apache|frankenphp|mariadb|ssl|apps\   <- generated
+  etc\nginx|frankenphp|mariadb|redis|ssl|apps\   <- generated
   www\                                           <- your projects
-  data\mariadb|mysql|postgresql|redis|mailpit\   <- data
+  data\mariadb|postgresql-<major>|redis|mailpit\   <- data
   logs\  tmp\
 ```
 
@@ -280,6 +297,6 @@ C:\Rustagon\
 
 - Subdomains like `api.erp.test` are already in the web server config and the SSL certificate, but the hosts file cannot do wildcards. Add them to *Extra domains* or a site's `domains` list (or use Acrylic DNS).
 - No site sharing (ngrok/cloudflared), no Memcached/MongoDB, and no per-site PHP version yet. All sites share the PHP version selected for the web server.
-- Built-in download URLs can go stale (MySQL is pinned to specific versions). If one fails, use Quick add with a current URL.
+- A version missing from the quick lists: download it and add it with *Add your own version* (Packages).
 
 MIT License.

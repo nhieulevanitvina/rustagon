@@ -14,7 +14,12 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Run services in the foreground (Ctrl+C to stop). No group = all.
-    Up { groups: Vec<String> },
+    Up {
+        groups: Vec<String>,
+        /// Stop everything (gracefully) after this many seconds - for scripts/CI
+        #[arg(long = "for")]
+        for_secs: Option<u64>,
+    },
     /// Status and active versions
     Status,
     /// Regenerate vhost/SSL/hosts config
@@ -23,12 +28,14 @@ enum Cmd {
     List,
     /// Download & install: rgn install php-8.4 nginx-stable mariadb-11.4 composer
     Install { ids: Vec<String> },
-    /// Quick add any version from a URL, local zip or folder:
-    /// rgn add postgresql 19.0 https://get.enterprisedb.com/postgresql/postgresql-19.0-3-windows-x64-binaries.zip --save
+    /// Add any version from a folder, zip or URL (like Laragon):
+    /// rgn add php D:\Downloads\php-8.3.37-Win32-vs16-x64
     Add {
         kind: String,
-        version: String,
         source: String,
+        /// Folder name under bin\<kind>\ (default: the folder / zip name)
+        #[arg(long)]
+        name: Option<String>,
         /// Remember the URL in catalog.toml
         #[arg(long)]
         save: bool,
@@ -43,7 +50,7 @@ enum Cmd {
     New {
         template: String,
         name: String,
-        /// auto | mariadb | mysql | postgres | none
+        /// auto | mariadb | postgres | none
         #[arg(long, default_value = "auto")]
         db: String,
     },
@@ -53,7 +60,7 @@ enum Cmd {
     Remove { kind: String, version: String },
     /// Service autostart (Start All): rgn auto mariadb on
     Auto { group: String, state: String },
-    /// Choose the web server: rgn web nginx | apache | frankenphp
+    /// Choose the web server: rgn web nginx | frankenphp
     Web { server: String },
     /// Enable/disable a PHP extension: rgn ext on redis
     Ext { action: String, name: String },
@@ -75,7 +82,7 @@ fn main() -> Result<()> {
     }
     let core = Core::open(Paths::detect(), true)?;
     match cli.cmd {
-        Cmd::Up { groups } => {
+        Cmd::Up { groups, for_secs } => {
             // no groups = like Start All: every installed service with Auto ticked
             let groups: Vec<String> = if groups.is_empty() {
                 services::GROUPS.iter().filter(|g| services::group_enabled(&core, g)).map(|s| s.to_string()).collect()
@@ -95,8 +102,13 @@ fn main() -> Result<()> {
                 let _ = tx.send(());
             })?;
             println!("Running. Press Ctrl+C to stop everything...");
+            let t0 = std::time::Instant::now();
             loop {
                 if rx.recv_timeout(std::time::Duration::from_secs(1)).is_ok() {
+                    break;
+                }
+                if for_secs.map(|s| t0.elapsed().as_secs() >= s).unwrap_or(false) {
+                    println!("--for {} s elapsed, stopping", for_secs.unwrap());
                     break;
                 }
                 core.sup.tick();
@@ -143,6 +155,7 @@ fn main() -> Result<()> {
             println!("OK: {} site(s)", s.len());
         }
         Cmd::List => {
+            core.refresh_online_catalog_blocking();
             let cat = core.catalog.read().unwrap().clone();
             for p in &cat.packages {
                 let inst = core.installed(&p.kind);
@@ -150,6 +163,7 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Install { ids } => {
+            core.refresh_online_catalog_blocking();
             if ids.is_empty() {
                 bail!("Example: rgn install php-8.4 nginx-stable mariadb-11.4 composer cacert adminer mailpit");
             }
@@ -189,8 +203,9 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Use { kind, version } => core.use_version(&kind, &version)?,
-        Cmd::Add { kind, version, source, save } => {
-            core.quick_add(&kind, &version, &source, save, &|_, _| {})?;
+        Cmd::Add { kind, source, name, save } => {
+            let d = core.quick_add(&kind, &source, name.as_deref(), save, &|_, _| {})?;
+            println!("OK: {}", d.display());
         }
         Cmd::Eject { site } => {
             let p = rustagon::vhost::eject_site(&core, &site)?;
@@ -203,7 +218,7 @@ fn main() -> Result<()> {
         }
         Cmd::Remove { kind, version } => core.remove_version(&kind, &version)?,
         Cmd::Db { engine, name } => {
-            let e = quickapp::DbEngine::parse(&engine).and_then(|e| e.group()).ok_or_else(|| anyhow::anyhow!("engine: mariadb | mysql | postgres"))?;
+            let e = quickapp::DbEngine::parse(&engine).and_then(|e| e.group()).ok_or_else(|| anyhow::anyhow!("engine: mariadb | postgres"))?;
             services::wait_ready(&core, e, 5).map_err(|_| anyhow::anyhow!("{e} is not running - start it first (rgn up {e})"))?;
             if e == "postgres" {
                 services::pg_exec(&core, &format!("CREATE DATABASE \"{name}\";"))?;
@@ -218,14 +233,13 @@ fn main() -> Result<()> {
         Cmd::Web { server } => {
             let w = match server.to_lowercase().as_str() {
                 "nginx" => rustagon::config::WebServer::Nginx,
-                "apache" | "httpd" => rustagon::config::WebServer::Apache,
                 "frankenphp" | "caddy" => rustagon::config::WebServer::FrankenPHP,
-                _ => bail!("nginx | apache | frankenphp"),
+                _ => bail!("nginx | frankenphp"),
             };
             core.update_cfg(|c| c.web_server = w)?;
         }
         Cmd::New { template, name, db } => {
-            let engine = quickapp::DbEngine::parse(&db).ok_or_else(|| anyhow::anyhow!("--db auto | mariadb | mysql | postgres | none"))?;
+            let engine = quickapp::DbEngine::parse(&db).ok_or_else(|| anyhow::anyhow!("--db auto | mariadb | postgres | none"))?;
             let tpl = quickapp::Template::parse(&template).ok_or_else(|| anyhow::anyhow!("Template: laravel | filament | wordpress | symfony | go | blank"))?;
             let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let d2 = done.clone();

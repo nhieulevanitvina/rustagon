@@ -27,6 +27,19 @@ jobs:
       - name: Build release
         run: cargo build --release
 
+      # Real Windows test: download Nginx/PHP/MariaDB/PostgreSQL/Redis/Mailpit/FrankenPHP,
+      # start them and check a PHP page can reach every service
+      - name: Smoke test (Windows)
+        shell: pwsh
+        run: ./ci/smoke.ps1 target/release
+
+      - name: Upload smoke-test logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-logs
+          path: ${{ runner.temp }}/rg/logs
+
       - name: Version
         id: ver
         shell: pwsh

@@ -1,5 +1,5 @@
 //! Auto virtual hosts (like Laragon's "Auto Virtual Hosts"):
-//! each folder in www/ -> <name>.test; generates Nginx / Apache / FrankenPHP (Caddyfile) config,
+//! each folder in www/ -> <name>.test; generates Nginx / FrankenPHP (Caddyfile) config,
 //! updates the hosts file and the SSL certificate.
 
 use crate::config::WebServer;
@@ -320,120 +320,6 @@ pub fn nginx_site(domain_line: &str, root: &Path, c: &GenCtx, default_server: bo
     )
 }
 
-// ----------------------------- Apache -----------------------------
-
-const APACHE_MODULES: &[&str] = &[
-    "mpm_event", // Linux only; Windows has mpm_winnt built in (filtered out: no file)
-    "access_compat", "actions", "alias", "allowmethods", "auth_basic", "authn_core", "authn_file", "authz_core",
-    "authz_host", "authz_user", "autoindex", "deflate", "dir", "env", "expires", "filter", "headers", "include",
-    "log_config", "mime", "negotiation", "proxy", "proxy_balancer", "proxy_fcgi", "proxy_http", "proxy_wstunnel",
-    "lbmethod_byrequests", "rewrite", "setenvif", "slotmem_shm", "socache_shmcb", "ssl", "status", "version",
-];
-
-/// Default content of etc/apache/httpd.conf (yours - created once, never overwritten).
-pub const APACHE_USER_CONF: &str = r#"# Your Apache settings, included after the modules are loaded.
-# Rustagon creates this file once and never overwrites it.
-# Your own virtual hosts go in etc/apache/sites/*.conf
-LogLevel warn
-DirectoryIndex index.php index.html index.htm
-AddType application/x-compress .Z
-AddType application/x-gzip .gz .tgz
-EnableSendfile off
-EnableMMAP off
-Timeout 300
-LimitRequestBody 0
-ProxyTimeout 300
-<Files ".ht*">
-    Require all denied
-</Files>
-"#;
-
-pub fn apache_main(c: &GenCtx) -> String {
-    let mods: String = APACHE_MODULES
-        .iter()
-        .filter(|m| !c.server_dir.join("modules").is_dir() || c.server_dir.join(format!("modules/mod_{m}.so")).exists())
-        .map(|m| format!("LoadModule {m}_module modules/mod_{m}.so\n"))
-        .collect();
-    let members: String =
-        c.php_ports.iter().map(|p| format!("    BalancerMember \"fcgi://127.0.0.1:{p}\"\n")).collect();
-    let https = if c.ssl.is_some() {
-        format!("Listen {}{}\nSSLSessionCache \"shmcb:{}/ssl_scache(512000)\"\nSSLProtocol all -SSLv3 -TLSv1 -TLSv1.1\n", c.bind_prefix(), c.https_port, fwd(&c.tmp_dir))
-    } else {
-        String::new()
-    };
-    format!(
-        r#"{MANAGED}
-# Your settings: etc/apache/httpd.conf   Your vhosts: etc/apache/sites/*.conf
-Define SRVROOT "{srv}"
-ServerRoot "{srv}"
-Listen {bind}{http}
-{https}
-{mods}
-ServerName localhost
-PidFile "{tmp}/httpd.pid"
-ErrorLog "{logs}/apache-error.log"
-TypesConfig conf/mime.types
-AcceptFilter http none
-AcceptFilter https none
-
-<Directory />
-    AllowOverride none
-    Require all denied
-</Directory>
-
-# php-cgi workers (Rustagon runs N processes, Apache load-balances)
-<Proxy "balancer://php">
-{members}</Proxy>
-<FilesMatch "\.php$">
-    SetHandler "proxy:balancer://php"
-</FilesMatch>
-
-Include "{etc}/apache/httpd.conf"
-IncludeOptional "{etc}/apache/rustagon/sites/*.conf"
-IncludeOptional "{etc}/apache/sites/*.conf"
-"#,
-        srv = fwd(&c.server_dir),
-        bind = c.bind_prefix(),
-        http = c.http_port,
-        tmp = fwd(&c.tmp_dir),
-        logs = fwd(&c.logs_dir),
-        etc = fwd(&c.etc_dir),
-    )
-}
-
-pub fn apache_site(server_name: &str, aliases: &str, root: &Path, c: &GenCtx) -> String {
-    let dir_block = format!(
-        "    DocumentRoot \"{r}\"\n    <Directory \"{r}\">\n        Options Indexes FollowSymLinks\n        AllowOverride All\n        Require all granted\n    </Directory>\n",
-        r = fwd(root)
-    );
-    apache_vhosts(server_name, aliases, &dir_block, c)
-}
-
-/// Reverse-proxy virtual hosts for app sites (WebSocket upgrade needs Apache 2.4.47+).
-pub fn apache_proxy_site(server_name: &str, aliases: &str, port: u16, c: &GenCtx) -> String {
-    let body = format!(
-        "    ProxyPreserveHost On\n    ProxyPass / \"http://127.0.0.1:{port}/\" upgrade=websocket\n    ProxyPassReverse / \"http://127.0.0.1:{port}/\"\n"
-    );
-    apache_vhosts(server_name, aliases, &body, c)
-}
-
-fn apache_vhosts(server_name: &str, aliases: &str, dir_block: &str, c: &GenCtx) -> String {
-    let alias_line = if aliases.is_empty() { String::new() } else { format!("    ServerAlias {aliases}\n") };
-    let mut s = format!(
-        "<VirtualHost *:{}>\n    ServerName {server_name}\n{alias_line}{dir_block}</VirtualHost>\n",
-        c.http_port
-    );
-    if let Some((cert, key)) = &c.ssl {
-        s.push_str(&format!(
-            "<VirtualHost *:{}>\n    ServerName {server_name}\n{alias_line}{dir_block}    SSLEngine on\n    SSLCertificateFile \"{}\"\n    SSLCertificateKeyFile \"{}\"\n</VirtualHost>\n",
-            c.https_port,
-            fwd(cert),
-            fwd(key)
-        ));
-    }
-    s
-}
-
 // ----------------------------- FrankenPHP (Caddyfile) -----------------------------
 
 /// Default etc/frankenphp/global.caddy (yours): imported inside the global options block.
@@ -465,7 +351,7 @@ pub fn caddyfile(sites: &[Site], c: &GenCtx) -> String {
         data = fwd(&c.tmp_dir.join("caddy")),
         etc = fwd(&c.etc_dir),
     );
-    s.push_str(&caddy_blocks(&["localhost".into(), "127.0.0.1".into()], &caddy_php_body(&c.apps_dir), c));
+    s.push_str(&caddy_blocks(&["localhost".into(), "127.0.0.1".into()], &caddy_php_body(&c.apps_dir, c), c));
     for st in sites {
         s.push_str(&caddy_site(st, c));
     }
@@ -473,7 +359,7 @@ pub fn caddyfile(sites: &[Site], c: &GenCtx) -> String {
     s
 }
 
-fn caddy_php_body(root: &Path) -> String {
+fn caddy_php_body(root: &Path, _c: &GenCtx) -> String {
     format!("\troot * \"{}\"\n\tencode zstd gzip\n\tphp_server\n", fwd(root))
 }
 
@@ -496,7 +382,7 @@ fn caddy_blocks(hosts: &[String], body: &str, c: &GenCtx) -> String {
 pub fn caddy_site(st: &Site, c: &GenCtx) -> String {
     let body = match &st.app {
         Some(a) => format!("\treverse_proxy 127.0.0.1:{}\n", a.port),
-        None => caddy_php_body(&st.root),
+        None => caddy_php_body(&st.root, c),
     };
     caddy_blocks(&st.server_names(), &body, c)
 }
@@ -528,13 +414,6 @@ pub fn eject_site(core: &Core, name: &str) -> Result<PathBuf> {
             match &site.app {
                 Some(a) => nginx_proxy_site(&names.join(" "), a.port, &c),
                 None => nginx_site(&names.join(" "), &site.root, &c, false),
-            },
-        ),
-        WebServer::Apache => (
-            format!("{}.conf", site.domain),
-            match &site.app {
-                Some(a) => apache_proxy_site(&site.domain, &names[1..].join(" "), a.port, &c),
-                None => apache_site(&site.domain, &names[1..].join(" "), &site.root, &c),
             },
         ),
         WebServer::FrankenPHP => (format!("{}.caddy", site.domain), caddy_site(&site, &c)),
@@ -761,21 +640,6 @@ pub fn sync(core: &Core, touch_hosts: bool) -> Result<Vec<Site>> {
                 )?;
             }
         }
-        WebServer::Apache => {
-            user_file(&srv_dir.join("httpd.conf"), APACHE_USER_CONF)?;
-            std::fs::write(managed.join("httpd.conf"), apache_main(&c))?;
-            std::fs::write(managed_sites.join("00-localhost.conf"), apache_site("localhost", "127.0.0.1", &p.apps(), &c))?;
-            for s in &auto {
-                let aliases = s.server_names()[1..].join(" ");
-                std::fs::write(
-                    managed_sites.join(format!("{}.conf", s.domain)),
-                    match &s.app {
-                        Some(a) => apache_proxy_site(&s.domain, &aliases, a.port, &c),
-                        None => apache_site(&s.domain, &aliases, &s.root, &c),
-                    },
-                )?;
-            }
-        }
         WebServer::FrankenPHP => {
             user_file(&srv_dir.join("global.caddy"), CADDY_USER_GLOBAL)?;
             // Caddy errors if an import glob matches nothing -> keep a placeholder
@@ -906,18 +770,6 @@ mod tests {
     }
 
     #[test]
-    fn apache_gen() {
-        let c = ctx(true);
-        let m = apache_main(&c);
-        assert!(m.contains("LoadModule proxy_fcgi_module modules/mod_proxy_fcgi.so"));
-        assert!(m.contains("BalancerMember \"fcgi://127.0.0.1:9101\""));
-        assert!(m.contains("Listen 443"));
-        let s = apache_site("blog.test", "*.blog.test", Path::new("C:/r/www/blog/public"), &c);
-        assert_eq!(s.matches("<VirtualHost").count(), 2);
-        assert!(s.contains("SSLEngine on"));
-    }
-
-    #[test]
     fn caddy_gen() {
         let c = ctx(true);
         let sites = vec![Site {
@@ -941,6 +793,7 @@ mod tests {
         assert!(f.contains("https://erp.test:443"));
         assert!(f.contains("php_server"));
         assert!(f.contains("reverse_proxy 127.0.0.1:8100"));
+
         assert!(f.contains("tls \"C:/r/etc/ssl/a.crt\""));
         assert_eq!(f.matches('{').count(), f.matches('}').count());
     }

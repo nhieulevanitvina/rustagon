@@ -25,13 +25,18 @@ pub struct ServiceSpec {
     pub restart: bool,
     /// Graceful stop command (e.g. mysqladmin shutdown, pg_ctl stop, nginx -s quit)
     pub stop_cmd: Option<(PathBuf, Vec<String>)>,
+    /// Started by a launcher that returns once the server runs in the background
+    /// (PostgreSQL's `pg_ctl start -w`): `exe args` is run to completion, the server is
+    /// considered running while `port` accepts connections, `stop_cmd` stops it.
+    pub external: bool,
 }
 
 struct Running {
     spec: ServiceSpec,
-    child: Child,
+    /// None for `external` services
+    child: Option<Child>,
     #[cfg(windows)]
-    job: crate::platform::Job,
+    job: Option<crate::platform::Job>,
     started: Instant,
     restarts: u32,
 }
@@ -89,11 +94,11 @@ impl Supervisor {
         let job = {
             let j = crate::platform::Job::new()?;
             j.assign(&child);
-            j
+            Some(j)
         };
         Ok(Running {
             spec: spec.clone(),
-            child,
+            child: Some(child),
             #[cfg(windows)]
             job,
             started: Instant::now(),
@@ -112,17 +117,49 @@ impl Supervisor {
                 );
             }
         }
-        let r = self.launch(&spec)?;
+        let r = if spec.external { self.launch_external(&spec)? } else { self.launch(&spec)? };
         self.crashed.lock().unwrap().remove(&spec.group);
-        crate::info!("started {} (pid {})", spec.id, r.child.id());
+        crate::info!("started {}{}", spec.id, r.child.as_ref().map(|c| format!(" (pid {})", c.id())).unwrap_or_default());
         self.inner.lock().unwrap().insert(spec.id.clone(), r);
         Ok(())
+    }
+
+    /// Run the launcher of an external service and wait for it.
+    fn launch_external(&self, spec: &ServiceSpec) -> Result<Running> {
+        let mut cmd = Command::new(&spec.exe);
+        cmd.args(&spec.args).stdin(Stdio::null());
+        if let Some(c) = &spec.cwd {
+            cmd.current_dir(c);
+        }
+        for (k, v) in &spec.env {
+            cmd.env(k, v);
+        }
+        crate::platform::hide_window(&mut cmd);
+        let out = cmd.output().map_err(|e| anyhow::anyhow!("Cannot start {}: {e}", spec.exe.display()))?;
+        if !out.status.success() {
+            bail!("{} failed:\n{}{}", spec.id, String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        }
+        Ok(Running {
+            spec: spec.clone(),
+            child: None,
+            #[cfg(windows)]
+            job: None,
+            started: Instant::now(),
+            restarts: 0,
+        })
+    }
+
+    fn alive(r: &mut Running) -> bool {
+        match r.child.as_mut() {
+            Some(c) => matches!(c.try_wait(), Ok(None)),
+            None => r.spec.port.map(|p| !crate::platform::port_free(p)).unwrap_or(false),
+        }
     }
 
     pub fn is_running(&self, id: &str) -> bool {
         let mut m = self.inner.lock().unwrap();
         match m.get_mut(id) {
-            Some(r) => matches!(r.child.try_wait(), Ok(None)),
+            Some(r) => Self::alive(r),
             None => false,
         }
     }
@@ -149,20 +186,24 @@ impl Supervisor {
             let _ = c.status();
             let t = Instant::now();
             while t.elapsed() < Duration::from_secs(15) {
-                if !matches!(r.child.try_wait(), Ok(None)) {
+                if !Self::alive(&mut r) {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(200));
             }
         }
         #[cfg(windows)]
-        r.job.kill();
-        #[cfg(unix)]
-        {
-            let _ = Command::new("kill").args(["-KILL", "--", &format!("-{}", r.child.id())]).status();
+        if let Some(j) = &r.job {
+            j.kill();
         }
-        let _ = r.child.kill();
-        let _ = r.child.wait();
+        if let Some(child) = r.child.as_mut() {
+            #[cfg(unix)]
+            {
+                let _ = Command::new("kill").args(["-KILL", "--", &format!("-{}", child.id())]).status();
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         crate::info!("stopped {id}");
     }
 
@@ -197,8 +238,13 @@ impl Supervisor {
         let mut m = self.inner.lock().unwrap();
         let mut dead = vec![];
         for (id, r) in m.iter_mut() {
-            if let Ok(Some(status)) = r.child.try_wait() {
-                dead.push((id.clone(), status.code()));
+            if let Some(c) = r.child.as_mut() {
+                if let Ok(Some(status)) = c.try_wait() {
+                    dead.push((id.clone(), status.code()));
+                }
+            } else if r.started.elapsed() > Duration::from_secs(5) && !Self::alive(r) {
+                // external: judged by its port, after giving it time to come up
+                dead.push((id.clone(), None));
             }
         }
         for (id, code) in dead {

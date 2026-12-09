@@ -38,7 +38,10 @@ struct Snap {
     /// kind -> (installed versions, active version)
     installed: BTreeMap<String, (Vec<String>, Option<String>)>,
     kinds: Vec<String>,
-    /// per catalog entry: versions installed from it
+    /// PHP version built into the active FrankenPHP
+    embedded_php: Option<String>,
+    /// catalog as of this snapshot + per entry: versions installed from it
+    catalog: Vec<rustagon::catalog::Entry>,
     entry_installed: Vec<Vec<String>>,
 }
 
@@ -80,9 +83,7 @@ struct App {
     quitting: bool,
     web_needs_restart: bool,
     qa_kind: String,
-    qa_version: String,
     qa_src: String,
-    qa_save: bool,
     extra_domains_text: String,
     confirm_remove: Option<(String, String)>,
     snap: Snap,
@@ -218,9 +219,7 @@ impl App {
             quitting: false,
             web_needs_restart: false,
             qa_kind: String::new(),
-            qa_version: String::new(),
             qa_src: String::new(),
-            qa_save: true,
             extra_domains_text: String::new(),
             confirm_remove: None,
             snap: Snap::default(),
@@ -228,6 +227,7 @@ impl App {
             core,
         };
         let _ = app.core.write_shims();
+        app.core.refresh_online_catalog();
         if app.core.cfg().start_all_on_launch {
             app.start_all();
         }
@@ -256,6 +256,9 @@ impl App {
             snap.installed.insert(k.clone(), (core.installed(k), cur));
         }
         snap.kinds = kinds;
+        if core.cfg().web_server == WebServer::FrankenPHP {
+            snap.embedded_php = core.frankenphp_php();
+        }
         for g in services::GROUPS {
             let running = core.sup.group_running(g);
             self.status.insert(g.to_string(), running);
@@ -273,6 +276,7 @@ impl App {
         if self.tab == Tab::Packages {
             let cat = core.catalog.read().unwrap().clone();
             snap.entry_installed = cat.packages.iter().map(|p| core.installed_for_entry(p)).collect();
+            snap.catalog = cat.packages;
         }
         self.snap = snap;
         self.last_refresh = Instant::now();
@@ -327,6 +331,7 @@ impl App {
     }
     fn open_database_tool(&mut self) {
         if let Some(h) = self.core.find_exe("heidisql", "heidisql") {
+            self.core.sync_heidisql_libs(); // libpq.dll for PostgreSQL connections
             let _ = std::process::Command::new(h).spawn();
         } else if self.core.installed("adminer").is_empty() {
             self.error = Some("No database tool installed - install HeidiSQL or Adminer in the Packages tab.".into());
@@ -374,9 +379,9 @@ impl App {
             ui.group(|ui| {
                 ui.label(RichText::new("Nothing installed yet").size(16.0).strong());
                 ui.label("Open the Packages tab and install what you want to run, for example:");
-                ui.label("  - a web server: Nginx, Apache or FrankenPHP");
+                ui.label("  - a web server: Nginx (any PHP version) or FrankenPHP (embedded PHP)");
                 ui.label("  - PHP (any version; several can be installed side by side)");
-                ui.label("  - databases: MariaDB, MySQL and/or PostgreSQL (they can run at the same time)");
+                ui.label("  - databases: MariaDB and/or PostgreSQL (they can run at the same time)");
                 ui.label("Each installed service then appears here with Start / Stop and its config files.");
                 if ui.button("Open Packages").clicked() {
                     self.tab = Tab::Packages;
@@ -452,17 +457,25 @@ impl App {
                 .on_hover_text("Open config files / logs");
                 ui.end_row();
                 // PHP sits right under the web server it feeds
-                if g == "web" && cfg.web_server.needs_php_cgi() {
+                if g == "web" {
                     ui.label("");
                     ui.label("");
-                    ui.label(RichText::new("  PHP").strong()).on_hover_text("php-cgi workers used by Nginx/Apache");
-                    self.version_combo(ui, "php", "ver-php-dash", Some("web"));
-                    ui.label(format!("{}-{}", cfg.php_cgi_port, cfg.php_cgi_port + cfg.php_cgi_workers.max(1) as u16 - 1));
+                    ui.label(RichText::new("  PHP").strong()).on_hover_text("PHP used by the web server");
+                    if cfg.web_server == WebServer::FrankenPHP {
+                        let v = self.snap.embedded_php.clone().unwrap_or_else(|| "embedded".into());
+                        ui.label(format!("{v} (built into FrankenPHP)"))
+                            .on_hover_text("FrankenPHP compiles PHP in. For another PHP version install another FrankenPHP release (Packages) or use Nginx.");
+                    } else {
+                        self.version_combo(ui, "php", "ver-php-dash", Some("web"));
+                    }
+                    if cfg.uses_php_cgi() {
+                        ui.label(format!("{}-{}", cfg.php_cgi_port, cfg.php_cgi_port + cfg.php_cgi_workers.max(1) as u16 - 1));
+                    }
                     ui.end_row();
                 }
             }
         });
-        if cfg.web_server.needs_php_cgi() && rows.iter().any(|r| r.0 == "web") && !self.snap.installed.contains_key("php") {
+        if cfg.uses_php_cgi() && rows.iter().any(|r| r.0 == "web") && !self.snap.installed.contains_key("php") {
             ui.colored_label(ORANGE, format!("⚠ {} needs PHP - install a PHP version in Packages.", cfg.web_server.label()));
         }
         if self.web_needs_restart {
@@ -599,7 +612,7 @@ impl App {
                 }
             })
             .response
-            .on_hover_text("Auto = first installed of MariaDB, MySQL, PostgreSQL");
+            .on_hover_text("Auto = first installed of MariaDB, PostgreSQL");
             let ok = rustagon::quickapp::valid_name(&self.quick_name);
             if ui.add_enabled(ok, egui::Button::new("Create")).clicked() {
                 let c = self.core.clone();
@@ -682,60 +695,66 @@ impl App {
         }
     }
 
+    /// Laragon-style "add": choose what it is + a folder / zip / URL. The folder keeps its name.
     fn ui_quick_add(&mut self, ui: &mut egui::Ui) {
-        egui::CollapsingHeader::new(RichText::new("➕ Quick add (any version: URL, local zip or folder)").strong())
-            .default_open(false)
-            .show(ui, |ui| {
-                ui.label(
-                    RichText::new(
-                        "Installs into bin\\<kind>\\<kind>-<version>. Example: kind = postgresql, version = 19.0, \
-                         source = https://get.enterprisedb.com/postgresql/postgresql-19.0-3-windows-x64-binaries.zip. \
-                         You can also just copy a folder into bin\\<kind>\\ yourself - it is picked up automatically.",
-                    )
+        ui.group(|ui| {
+            ui.label(RichText::new("➕ Add your own version (folder, .zip or download URL)").strong());
+            ui.horizontal(|ui| {
+                ui.label("What:");
+                egui::ComboBox::from_id_salt("qa-kinds")
+                    .selected_text(if self.qa_kind.is_empty() { "choose..." } else { self.qa_kind.as_str() })
+                    .show_ui(ui, |ui| {
+                        for k in [
+                            "php", "nginx", "frankenphp", "mariadb", "postgresql", "redis", "mailpit", "go",
+                            "nodejs", "composer", "git", "heidisql",
+                        ] {
+                            if ui.selectable_label(self.qa_kind == k, k).clicked() {
+                                self.qa_kind = k.into();
+                            }
+                        }
+                    });
+                if ui.button("📁 Folder...").on_hover_text("e.g. a PHP folder you unzipped from php.net").clicked() {
+                    if let Some(p) = rfd::FileDialog::new().set_title("Choose the folder").pick_folder() {
+                        self.qa_src = p.display().to_string();
+                    }
+                }
+                if ui.button("🗜 Zip...").clicked() {
+                    if let Some(p) = rfd::FileDialog::new().add_filter("zip", &["zip"]).set_title("Choose the zip file").pick_file() {
+                        self.qa_src = p.display().to_string();
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("From:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.qa_src)
+                        .hint_text("D:\\Downloads\\php-8.3.37-Win32-vs16-x64   or   https://...zip")
+                        .desired_width(470.0),
+                );
+                let ok = !self.qa_kind.is_empty() && !self.qa_src.trim().is_empty();
+                if ui.add_enabled(ok, egui::Button::new("Add")).clicked() {
+                    let c = self.core.clone();
+                    let (k, src) = (self.qa_kind.clone(), self.qa_src.clone());
+                    self.core.spawn_task(format!("Add {k}"), move |t| {
+                        let t2 = t.clone();
+                        let dir = c.quick_add(&k, &src, None, false, &move |done, total| {
+                            if let Some(total) = total {
+                                t2.progress(done as f32 / total as f32);
+                            }
+                            t2.status(format!("{:.1} MB", done as f64 / 1e6));
+                        })?;
+                        t.status(format!("Added {}", dir.file_name().unwrap().to_string_lossy()));
+                        Ok(())
+                    });
+                    self.qa_src.clear();
+                }
+            });
+            ui.label(
+                RichText::new("It is copied to bin\\<what>\\<folder name> and appears in Installed. Copying a folder into bin\\<what>\\ yourself works too.")
                     .small()
                     .weak(),
-                );
-                egui::Grid::new("qa").num_columns(2).show(ui, |ui| {
-                    ui.label("Kind");
-                    ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut self.qa_kind).hint_text("php, nginx, apache, mariadb, mysql, postgresql, redis, go, nodejs...").desired_width(320.0));
-                        egui::ComboBox::from_id_salt("qa-kinds").selected_text("pick").width(60.0).show_ui(ui, |ui| {
-                            for k in ["php", "nginx", "apache", "frankenphp", "mariadb", "mysql", "postgresql", "redis", "mailpit", "go", "nodejs", "composer", "git"] {
-                                if ui.selectable_label(self.qa_kind == k, k).clicked() {
-                                    self.qa_kind = k.into();
-                                }
-                            }
-                        });
-                    });
-                    ui.end_row();
-                    ui.label("Version");
-                    ui.add(egui::TextEdit::singleline(&mut self.qa_version).hint_text("19.0").desired_width(120.0));
-                    ui.end_row();
-                    ui.label("Source");
-                    ui.add(egui::TextEdit::singleline(&mut self.qa_src).hint_text("https://...zip  or  D:\\downloads\\x.zip  or  a folder").desired_width(460.0));
-                    ui.end_row();
-                });
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.qa_save, "Remember URL in catalog.toml");
-                    let ok = !self.qa_kind.trim().is_empty() && !self.qa_version.trim().is_empty() && !self.qa_src.trim().is_empty();
-                    if ui.add_enabled(ok, egui::Button::new("⬇ Add")).clicked() {
-                        let c = self.core.clone();
-                        let (k, v, src, save) = (self.qa_kind.clone(), self.qa_version.clone(), self.qa_src.clone(), self.qa_save);
-                        self.core.spawn_task(format!("Quick add {k} {v}"), move |t| {
-                            let t2 = t.clone();
-                            c.quick_add(&k, &v, &src, save, &move |done, total| {
-                                if let Some(total) = total {
-                                    t2.progress(done as f32 / total as f32);
-                                }
-                                t2.status(format!("{:.1} MB", done as f64 / 1e6));
-                            })?;
-                            t.status("Done");
-                            Ok(())
-                        });
-                        self.qa_src.clear();
-                    }
-                });
-            });
+            );
+        });
         ui.add_space(6.0);
     }
 
@@ -806,9 +825,9 @@ impl App {
                     platform::open(&self.core.paths.catalog_file().display().to_string());
                 }
             });
-            let cat = self.core.catalog.read().unwrap().clone();
+            let packages = self.snap.catalog.clone();
             egui::Grid::new("pkgs").num_columns(3).striped(true).spacing([14.0, 6.0]).show(ui, |ui| {
-                for (i, p) in cat.packages.iter().enumerate() {
+                for (i, p) in packages.iter().enumerate() {
                     ui.label(RichText::new(&p.label).strong());
                     let mine = self.snap.entry_installed.get(i).cloned().unwrap_or_default();
                     ui.label(if mine.is_empty() {
@@ -854,7 +873,7 @@ impl App {
 
     fn ui_php(&mut self, ui: &mut egui::Ui) {
         let cfg = self.core.cfg();
-        let kind = if cfg.web_server == WebServer::FrankenPHP { "frankenphp" } else { "php" };
+        let kind = if cfg.uses_php_cgi() { "php" } else { "frankenphp" };
         ui.horizontal(|ui| {
             ui.label(if kind == "php" { "PHP version:" } else { "FrankenPHP (embedded PHP):" });
             self.version_combo(ui, kind, "ver-php-tab", Some("web"));
@@ -879,6 +898,13 @@ impl App {
             self.ext_cache = Some((dir.clone(), phpini::list_extensions(&dir).unwrap_or_default()));
         }
         ui.add_space(6.0);
+        let mut opcache = phpini::get_directive(&dir, "opcache.enable").map(|v| v == "1" || v.eq_ignore_ascii_case("on")).unwrap_or(false);
+        if ui.checkbox(&mut opcache, "OPcache (faster PHP; code changes still picked up immediately)").changed() {
+            match phpini::set_directive_in(&dir, "opcache.enable", if opcache { "1" } else { "0" }) {
+                Ok(_) => self.web_needs_restart = true,
+                Err(e) => self.error = Some(e.to_string()),
+            }
+        }
         ui.heading("Extensions");
         let mut toggle = None;
         if let Some((_, exts)) = &mut self.ext_cache {
@@ -967,7 +993,6 @@ impl App {
                 port(ui, "HTTPS", &mut d.https_port);
                 ui.end_row();
                 port(ui, "MariaDB", &mut d.mariadb_port);
-                port(ui, "MySQL", &mut d.mysql_port);
                 ui.end_row();
                 port(ui, "PostgreSQL", &mut d.postgres_port);
                 port(ui, "Redis", &mut d.redis_port);
@@ -985,7 +1010,7 @@ impl App {
                 ui.add(egui::DragValue::new(&mut d.php_cgi_workers).range(1..=32));
             });
             ui.horizontal(|ui| {
-                ui.label("MySQL root password:");
+                ui.label("MariaDB root password:");
                 ui.add(egui::TextEdit::singleline(&mut d.mysql_root_password).password(true).desired_width(160.0));
             });
             ui.label(RichText::new("(Only used when the data folder is first initialized)").small().weak());
@@ -1014,7 +1039,6 @@ impl App {
                         new.web_server = disk.web_server;
                         new.web = disk.web;
                         new.mariadb = disk.mariadb;
-                        new.mysql = disk.mysql;
                         new.postgres = disk.postgres;
                         new.redis = disk.redis;
                         new.mailpit = disk.mailpit;

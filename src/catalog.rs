@@ -38,7 +38,7 @@ fn default_pick() -> String {
 pub struct Entry {
     /// Unique id, used by the CLI: `rgn install php-8.4`
     pub id: String,
-    /// Kind = folder name under bin/  (php, nginx, apache, frankenphp, mariadb, ...)
+    /// Kind = folder name under bin/  (php, nginx, frankenphp, mariadb, ...)
     pub kind: String,
     pub label: String,
     pub source: Source,
@@ -70,7 +70,7 @@ fn e(id: &str, kind: &str, label: &str, source: Source) -> Entry {
 impl Catalog {
     pub fn builtin() -> Self {
         let php = |minor: &str| {
-            e(&format!("php-{minor}"), "php", &format!("PHP {minor} (NTS x64)"), Source::PhpRelease { minor: minor.into() })
+            e(&format!("php-{minor}"), "php", &format!("PHP {minor} (x64)"), Source::PhpRelease { minor: minor.into() })
         };
         let mariadb = |series: &str| {
             e(
@@ -100,11 +100,10 @@ impl Catalog {
             )
         };
         let mut packages = vec![
+            php("8.6"),
             php("8.5"),
             php("8.4"),
             php("8.3"),
-            php("8.2"),
-            php("8.1"),
             e("nginx-stable", "nginx", "Nginx (stable)", Source::Scrape {
                 page: "https://nginx.org/en/download.html".into(),
                 pattern: r"/download/nginx-(\d+\.\d+\.\d+)\.zip".into(),
@@ -117,37 +116,21 @@ impl Catalog {
                 url: "https://nginx.org/download/nginx-{v}.zip".into(),
                 pick: "first".into(),
             }),
-            e("apache", "apache", "Apache 2.4 (Apache Lounge, Win64)", Source::Scrape {
-                page: "https://www.apachelounge.com/download/".into(),
-                pattern: r"(?i)/download/(VS\d+/binaries/httpd-[\d.]+-\d+-win64-VS\d+)\.zip".into(),
-                url: "https://www.apachelounge.com/download/{v}.zip".into(),
-                pick: "first".into(),
-            }),
             e("frankenphp", "frankenphp", "FrankenPHP (Caddy + embedded PHP, native Windows)", Source::GithubLatest {
                 repo: "php/frankenphp".into(),
                 // official name: frankenphp-windows-x86_64.zip (older builds: ...-Win32-vs17-x64.zip)
-                asset: r"(?i)^frankenphp-windows-x86_64\.zip$|windows.*x86_64.*\.zip$|Win32-vs\d+-x64\.zip$".into(),
+                asset: FRANKENPHP_ASSET.into(),
             }),
             mariadb("11.8"),
             mariadb("11.4"),
             mariadb("10.11"),
-            e("mysql-8.0", "mysql", "MySQL 8.0", Source::Url {
-                url: "https://cdn.mysql.com/archives/mysql-8.0/mysql-8.0.43-winx64.zip".into(),
-                version: "8.0.43".into(),
-            }),
-            e("mysql-8.4", "mysql", "MySQL 8.4 LTS", Source::Url {
-                url: "https://cdn.mysql.com/archives/mysql-8.4/mysql-8.4.6-winx64.zip".into(),
-                version: "8.4.6".into(),
-            }),
             pg("19"),
             pg("18"),
             pg("17"),
             pg("16"),
-            pg("15"),
-            pg("14"),
             e("redis", "redis", "Redis (Windows build)", Source::GithubLatest {
                 repo: "redis-windows/redis-windows".into(),
-                asset: r"(?i)windows.*x64.*\.zip$".into(),
+                asset: REDIS_ASSET.into(),
             }),
             e("mailpit", "mailpit", "Mailpit (local mail catcher)", Source::GithubLatest {
                 repo: "axllent/mailpit".into(),
@@ -194,6 +177,37 @@ impl Catalog {
     }
 
     /// Add/replace one entry in the user's catalog.toml.
+    /// Quick list for PHP: the 4 newest branches offered online (e.g. 8.6, 8.5, 8.4, 8.3).
+    pub fn add_php_minors(&mut self, minors: &[String]) {
+        let entries: Vec<Entry> = minors
+            .iter()
+            .take(QUICK_PHP)
+            .map(|m| e(&format!("php-{m}"), "php", &format!("PHP {m} (x64)"), Source::PhpRelease { minor: m.clone() }))
+            .collect();
+        if !entries.is_empty() {
+            self.replace_builtin_kind("php", entries);
+        }
+    }
+
+    /// Replace the built-in entries of a kind (keeps their position and any user entries).
+    pub fn replace_builtin_kind(&mut self, kind: &str, entries: Vec<Entry>) {
+        let builtin: Vec<String> = Self::builtin().packages.iter().filter(|p| p.kind == kind).map(|p| p.id.clone()).collect();
+        let pos = self.packages.iter().position(|p| p.kind == kind).unwrap_or(self.packages.len());
+        self.packages.retain(|p| !(p.kind == kind && (builtin.contains(&p.id) || p.note.as_deref() == Some(ONLINE))));
+        let pos = pos.min(self.packages.len());
+        for (i, mut x) in entries.into_iter().enumerate() {
+            if self.get(&x.id).is_none() {
+                x.note = Some(ONLINE.into());
+                self.packages.insert(pos + i, x);
+            }
+        }
+    }
+
+    /// First entry of a kind: `rgn install redis` = newest listed Redis.
+    pub fn first_of_kind(&self, kind: &str) -> Option<&Entry> {
+        self.packages.iter().find(|p| p.kind == kind)
+    }
+
     pub fn save_user_entry(path: &Path, entry: Entry) -> Result<()> {
         let mut user = Catalog { packages: read_user(path)? };
         user.upsert(entry);
@@ -212,6 +226,102 @@ impl Catalog {
     pub fn get(&self, id: &str) -> Option<&Entry> {
         self.packages.iter().find(|p| p.id == id)
     }
+}
+
+/// How many versions the quick lists show
+const QUICK_PHP: usize = 4;
+const ONLINE: &str = "online";
+const FRANKENPHP_ASSET: &str = r"(?i)^frankenphp-windows-x86_64\.zip$|windows.*x86_64.*\.zip$|Win32-vs\d+-x64\.zip$";
+/// Standalone Redis zips only (not the "-with-Service" variants)
+const REDIS_ASSET: &str = r"(?i)^Redis-[\d.]+-Windows-x64-(msys2|cygwin)\.zip$";
+
+/// Recent (non-prerelease) GitHub releases that have a matching asset, newest first.
+pub fn github_recent(repo: &str, asset: &str, count: usize, kind: &str, label: &str) -> Result<Vec<Entry>> {
+    let json: serde_json::Value =
+        serde_json::from_str(&get_text(&format!("https://api.github.com/repos/{repo}/releases?per_page=30"))?)?;
+    let re = Regex::new(asset)?;
+    let php = Regex::new(r"PHP\s*v?(\d+\.\d+)")?;
+    let mut out = vec![];
+    for rel in json.as_array().cloned().unwrap_or_default() {
+        if rel["prerelease"].as_bool() == Some(true) || rel["draft"].as_bool() == Some(true) {
+            continue;
+        }
+        let assets = rel["assets"].as_array().cloned().unwrap_or_default();
+        // prefer the first pattern alternative's order: msys2 before cygwin etc.
+        let mut found: Vec<&serde_json::Value> = assets.iter().filter(|a| re.is_match(a["name"].as_str().unwrap_or(""))).collect();
+        found.sort_by_key(|a| !a["name"].as_str().unwrap_or("").to_lowercase().contains("msys2"));
+        let Some(a) = found.first() else { continue };
+        let ver = rel["tag_name"].as_str().unwrap_or("").trim_start_matches('v').to_string();
+        let mut lbl = format!("{label} {ver}");
+        if kind == "frankenphp" {
+            if let Some(m) = php.captures(rel["body"].as_str().unwrap_or("")) {
+                lbl.push_str(&format!(" (PHP {})", &m[1]));
+            }
+        }
+        out.push(Entry {
+            id: format!("{kind}-{ver}"),
+            kind: kind.into(),
+            label: lbl,
+            source: Source::Url { url: a["browser_download_url"].as_str().unwrap_or("").into(), version: ver },
+            single_file: None,
+            note: None,
+        });
+        if out.len() >= count {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// The newest stable Go releases (go.dev lists the current and the previous minor).
+pub fn go_recent(count: usize) -> Result<Vec<Entry>> {
+    let json: serde_json::Value = serde_json::from_str(&get_text("https://go.dev/dl/?mode=json")?)?;
+    let mut out = vec![];
+    for rel in json.as_array().cloned().unwrap_or_default().iter().filter(|r| r["stable"].as_bool() == Some(true)) {
+        let one = serde_json::Value::Array(vec![rel.clone()]);
+        if let Ok(r) = resolve_go_json(&one) {
+            out.push(Entry {
+                id: format!("go-{}", r.version),
+                kind: "go".into(),
+                label: format!("Go {}", r.version),
+                source: Source::Url { url: r.url, version: r.version },
+                single_file: None,
+                note: None,
+            });
+        }
+        if out.len() >= count {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Newest release of the most recent Node.js LTS lines (one per major).
+pub fn node_recent(count: usize) -> Result<Vec<Entry>> {
+    let json: serde_json::Value = serde_json::from_str(&get_text("https://nodejs.org/dist/index.json")?)?;
+    let mut seen: Vec<String> = vec![];
+    let mut out = vec![];
+    for rel in json.as_array().cloned().unwrap_or_default().iter().filter(|r| r["lts"].is_string()) {
+        let v = rel["version"].as_str().unwrap_or("").to_string();
+        let major = v.trim_start_matches('v').split('.').next().unwrap_or("").to_string();
+        if seen.contains(&major) {
+            continue;
+        }
+        seen.push(major);
+        let ver = v.trim_start_matches('v').to_string();
+        out.push(Entry {
+            id: format!("nodejs-{ver}"),
+            kind: "nodejs".into(),
+            label: format!("Node.js {ver} LTS ({})", rel["lts"].as_str().unwrap_or("")),
+            source: Source::Url { url: format!("https://nodejs.org/dist/{v}/node-{v}-win-x64.zip"), version: ver },
+            single_file: None,
+            note: None,
+        });
+        if out.len() >= count {
+            break;
+        }
+    }
+    Ok(out)
 }
 
 const USER_HEADER: &str = r#"# rustagon-catalog: v2
@@ -296,9 +406,10 @@ pub fn resolve(entry: &Entry) -> Result<Resolved> {
     match &entry.source {
         Source::Url { url, version } => Ok(Resolved { url: url.clone(), version: version.clone(), sha256: None }),
         Source::PhpRelease { minor } => {
-            let json: serde_json::Value =
-                serde_json::from_str(&get_text("https://windows.php.net/downloads/releases/releases.json")?)?;
-            resolve_php_json(&json, minor)
+            let (json, base) = php_releases()?;
+            let mut r = resolve_php_json(&json, minor)?;
+            r.url = format!("{base}{}", r.url.trim_start_matches("https://windows.php.net/downloads/releases/"));
+            Ok(r)
         }
         Source::GithubLatest { repo, asset } => {
             let url = format!("https://api.github.com/repos/{repo}/releases/latest");
@@ -350,14 +461,39 @@ fn clean_version(v: &str) -> String {
         .unwrap_or_else(|| v.to_string())
 }
 
+/// PHP's Windows release index; windows.php.net first, the php.net mirror as fallback.
+const PHP_RELEASE_BASES: [&str; 2] =
+    ["https://windows.php.net/downloads/releases/", "https://www.php.net/~windows/releases/"];
+
+pub fn php_releases() -> Result<(serde_json::Value, &'static str)> {
+    let mut last = anyhow!("no source");
+    for base in PHP_RELEASE_BASES {
+        match get_text(&format!("{base}releases.json")).and_then(|t| Ok(serde_json::from_str(&t)?)) {
+            Ok(j) => return Ok((j, base)),
+            Err(e) => last = e,
+        }
+    }
+    Err(last.context("Cannot read the PHP release list"))
+}
+
+/// PHP branches currently offered for Windows (e.g. ["8.6", "8.5", ...]), newest first.
+pub fn online_php_minors() -> Result<Vec<String>> {
+    let (json, _) = php_releases()?;
+    let mut v: Vec<String> = json.as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
+    v.sort_by(|a, b| version_key(b).cmp(&version_key(a)));
+    Ok(v)
+}
+
 pub fn resolve_php_json(json: &serde_json::Value, minor: &str) -> Result<Resolved> {
     let rel = json.get(minor).ok_or_else(|| anyhow!("windows.php.net no longer lists PHP {minor} (probably end-of-life - use type=url with a link from /archives/)"))?;
     let version = rel["version"].as_str().unwrap_or(minor).to_string();
     let obj = rel.as_object().ok_or_else(|| anyhow!("Unexpected releases.json format"))?;
+    // NTS is the right build for php-cgi; fall back to Thread Safe (also works) if only that exists
     let (_, build) = obj
         .iter()
         .find(|(k, _)| k.starts_with("nts-") && k.ends_with("-x64"))
-        .ok_or_else(|| anyhow!("No NTS x64 build for PHP {minor}"))?;
+        .or_else(|| obj.iter().find(|(k, _)| k.starts_with("ts-") && k.ends_with("-x64")))
+        .ok_or_else(|| anyhow!("No x64 build for PHP {minor}"))?;
     let path = build["zip"]["path"].as_str().ok_or_else(|| anyhow!("Missing zip.path"))?;
     Ok(Resolved {
         url: format!("https://windows.php.net/downloads/releases/{path}"),
@@ -443,6 +579,29 @@ mod tests {
         let back: Catalog = toml::from_str(&s).unwrap();
         assert_eq!(back.packages.len(), c.packages.len());
         assert!(back.get("frankenphp").is_some());
+    }
+
+    #[test]
+    fn quick_lists() {
+        let mut c = Catalog::builtin();
+        assert!(c.packages.iter().all(|p| p.kind != "apache" && p.kind != "mysql"));
+        c.add_php_minors(&["8.7".into(), "8.6".into(), "8.5".into(), "8.4".into(), "8.3".into()]);
+        let php: Vec<&str> = c.packages.iter().filter(|p| p.kind == "php").map(|p| p.id.as_str()).collect();
+        assert_eq!(php, ["php-8.7", "php-8.6", "php-8.5", "php-8.4"]);
+        let r = |v: &str| Entry {
+            id: format!("redis-{v}"),
+            kind: "redis".into(),
+            label: v.into(),
+            source: Source::Url { url: String::new(), version: v.into() },
+            single_file: None,
+            note: None,
+        };
+        c.replace_builtin_kind("redis", vec![r("8.2.1"), r("8.0.3")]);
+        let ids: Vec<&str> = c.packages.iter().filter(|p| p.kind == "redis").map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["redis-8.2.1", "redis-8.0.3"]);
+        assert_eq!(c.first_of_kind("redis").unwrap().id, "redis-8.2.1");
+        c.replace_builtin_kind("redis", vec![r("8.4.0")]); // a later refresh replaces the online ones
+        assert_eq!(c.packages.iter().filter(|p| p.kind == "redis").count(), 1);
     }
 
     #[test]

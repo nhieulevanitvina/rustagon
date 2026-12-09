@@ -121,12 +121,8 @@ fn run_stream(core: &Core, task: &TaskHandle, cwd: &Path, program: &Path, args: 
 
 fn composer(core: &Core, task: &TaskHandle, cwd: &Path, args: &[&str]) -> Result<()> {
     let php = core.require_exe("php", "php")?;
-    // Composer (and the CA bundle it needs for HTTPS) are fetched on first use
-    for dep in ["cacert", "composer"] {
-        if core.installed(dep).is_empty() {
-            task.status(format!("Installing {dep}..."));
-            core.install(dep, &|_, _| {})?;
-        }
+    if core.installed("composer").is_empty() {
+        bail!("Composer is not installed - install it in the Packages tab");
     }
     let phar = core.require_dir("composer")?.join("composer.phar");
     let mut all = vec![phar.to_str().unwrap()];
@@ -153,19 +149,17 @@ fn set_env(file: &Path, pairs: &[(&str, &str)]) -> Result<()> {
 pub enum DbEngine {
     Auto,
     MariaDB,
-    MySQL,
     Postgres,
     /// No server database (Laravel keeps SQLite)
     None,
 }
 
 impl DbEngine {
-    pub const ALL: [DbEngine; 5] = [DbEngine::Auto, DbEngine::MariaDB, DbEngine::MySQL, DbEngine::Postgres, DbEngine::None];
+    pub const ALL: [DbEngine; 4] = [DbEngine::Auto, DbEngine::MariaDB, DbEngine::Postgres, DbEngine::None];
     pub fn label(self) -> &'static str {
         match self {
             DbEngine::Auto => "Auto",
             DbEngine::MariaDB => "MariaDB",
-            DbEngine::MySQL => "MySQL",
             DbEngine::Postgres => "PostgreSQL",
             DbEngine::None => "None (SQLite)",
         }
@@ -173,7 +167,6 @@ impl DbEngine {
     pub fn group(self) -> Option<&'static str> {
         match self {
             DbEngine::MariaDB => Some("mariadb"),
-            DbEngine::MySQL => Some("mysql"),
             DbEngine::Postgres => Some("postgres"),
             _ => None,
         }
@@ -181,7 +174,6 @@ impl DbEngine {
     fn from_kind(k: &str) -> Self {
         match k {
             "mariadb" => DbEngine::MariaDB,
-            "mysql" => DbEngine::MySQL,
             "postgresql" => DbEngine::Postgres,
             _ => DbEngine::None,
         }
@@ -190,7 +182,6 @@ impl DbEngine {
         match s.to_lowercase().as_str() {
             "auto" => Some(DbEngine::Auto),
             "mariadb" => Some(DbEngine::MariaDB),
-            "mysql" => Some(DbEngine::MySQL),
             "postgres" | "postgresql" | "pgsql" => Some(DbEngine::Postgres),
             "none" | "sqlite" => Some(DbEngine::None),
             _ => None,
@@ -209,12 +200,12 @@ pub fn create(core: &Core, task: &TaskHandle, tpl: Template, name: &str, engine:
     }
     let cfg = core.cfg();
     let db = name.replace('-', "_");
-    // Which database engine (Auto = first installed of MariaDB, MySQL, PostgreSQL)
+    // Which database engine (Auto = first installed of MariaDB, PostgreSQL)
     let engine = if !tpl.needs_db() {
         DbEngine::None
     } else {
         match engine {
-            DbEngine::Auto => ["mariadb", "mysql", "postgresql"]
+            DbEngine::Auto => ["mariadb", "postgresql"]
                 .iter()
                 .find(|k| !core.installed(k).is_empty())
                 .map(|k| DbEngine::from_kind(k))
@@ -222,8 +213,8 @@ pub fn create(core: &Core, task: &TaskHandle, tpl: Template, name: &str, engine:
             e => e,
         }
     };
-    if tpl == Template::WordPress && !matches!(engine, DbEngine::MariaDB | DbEngine::MySQL) {
-        bail!("WordPress needs MariaDB or MySQL - install one in the Packages tab");
+    if tpl == Template::WordPress && engine != DbEngine::MariaDB {
+        bail!("WordPress needs MariaDB - install it in the Packages tab");
     }
     if let Some(group) = engine.group() {
         task.status(format!("Creating database {db} in {}...", engine.label()));
@@ -258,15 +249,33 @@ pub fn create(core: &Core, task: &TaskHandle, tpl: Template, name: &str, engine:
         Template::Laravel | Template::LaravelFilament => {
             task.status("composer create-project laravel/laravel ...");
             composer(core, task, &www, &["create-project", "laravel/laravel", name, "--prefer-dist"])?;
-            let mut env: Vec<(&str, String)> = vec![
-                ("APP_URL", format!("{scheme}://{domain}")),
-                ("MAIL_MAILER", "smtp".into()),
-                ("MAIL_HOST", "127.0.0.1".into()),
-                ("MAIL_PORT", cfg.mailpit_smtp_port.to_string()),
-            ];
+            let mut env: Vec<(&str, String)> = vec![("APP_URL", format!("{scheme}://{domain}"))];
+            // Mailpit installed -> mail goes to it
+            if !core.installed("mailpit").is_empty() {
+                env.extend([
+                    ("MAIL_MAILER", "smtp".into()),
+                    ("MAIL_HOST", "127.0.0.1".into()),
+                    ("MAIL_PORT", cfg.mailpit_smtp_port.to_string()),
+                ]);
+            }
+            // Redis installed -> cache, sessions and queues on Redis through predis
+            // (pure PHP client: works with every PHP version, no phpredis DLL needed)
+            let use_redis = !core.installed("redis").is_empty();
+            if use_redis {
+                task.status("composer require predis/predis ...");
+                composer(core, task, &dir, &["require", "predis/predis"])?;
+                env.extend([
+                    ("REDIS_CLIENT", "predis".into()),
+                    ("REDIS_HOST", "127.0.0.1".into()),
+                    ("REDIS_PORT", cfg.redis_port.to_string()),
+                    ("CACHE_STORE", "redis".into()),
+                    ("SESSION_DRIVER", "redis".into()),
+                    ("QUEUE_CONNECTION", "redis".into()),
+                ]);
+            }
             match engine {
-                DbEngine::MariaDB | DbEngine::MySQL => env.extend([
-                    ("DB_CONNECTION", if engine == DbEngine::MySQL { "mysql".into() } else { "mariadb".into() }),
+                DbEngine::MariaDB => env.extend([
+                    ("DB_CONNECTION", "mariadb".into()),
                     ("DB_HOST", "127.0.0.1".into()),
                     ("DB_PORT", crate::services::mysql_like_port(core, engine.group().unwrap()).to_string()),
                     ("DB_DATABASE", db.clone()),

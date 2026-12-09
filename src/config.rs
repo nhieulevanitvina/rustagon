@@ -5,31 +5,26 @@ use std::path::Path;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum WebServer {
+    /// ("apache" from older settings files is read as Nginx - Apache support was removed)
     #[default]
+    #[serde(alias = "apache")]
     Nginx,
-    Apache,
     FrankenPHP,
 }
 
 impl WebServer {
-    pub const ALL: [WebServer; 3] = [WebServer::Nginx, WebServer::Apache, WebServer::FrankenPHP];
+    pub const ALL: [WebServer; 2] = [WebServer::Nginx, WebServer::FrankenPHP];
     pub fn kind(self) -> &'static str {
         match self {
             WebServer::Nginx => "nginx",
-            WebServer::Apache => "apache",
             WebServer::FrankenPHP => "frankenphp",
         }
     }
     pub fn label(self) -> &'static str {
         match self {
             WebServer::Nginx => "Nginx",
-            WebServer::Apache => "Apache",
             WebServer::FrankenPHP => "FrankenPHP",
         }
-    }
-    /// Nginx/Apache need php-cgi; FrankenPHP embeds PHP.
-    pub fn needs_php_cgi(self) -> bool {
-        !matches!(self, WebServer::FrankenPHP)
     }
 }
 
@@ -42,8 +37,9 @@ pub struct Config {
     pub web: bool,
     pub mariadb: bool,
     pub mariadb_port: u16,
-    pub mysql: bool,
-    pub mysql_port: u16,
+    /// Pre-0.4 port shared by MariaDB/MySQL; migrated on load
+    #[serde(skip_serializing)]
+    pub mysql_port: Option<u16>,
     /// Pre-0.4 key ("mariadb" / "mysql" / "none"); migrated on load
     #[serde(skip_serializing)]
     pub database: Option<String>,
@@ -56,7 +52,7 @@ pub struct Config {
     pub listen_lan: bool,
     pub http_port: u16,
     pub https_port: u16,
-    /// root password used for MariaDB and MySQL (set at first initialization)
+    /// MariaDB root password (set at first initialization)
     pub mysql_root_password: String,
     pub php_cgi_port: u16,
     /// php-cgi on Windows handles one request at a time -> run several workers.
@@ -85,7 +81,7 @@ pub struct Config {
     /// Extra environment variables for every service, app, process and the Terminal
     pub env: BTreeMap<String, String>,
     /// Extra command-line arguments per service:
-    /// keys = web, php-cgi, mariadb, mysql, postgres, redis, mailpit
+    /// keys = web, php-cgi, mariadb, postgres, redis, mailpit
     pub extra_args: BTreeMap<String, Vec<String>>,
     /// Background processes (like Laragon's Procfile): queue workers, vite, schedulers...
     #[serde(rename = "process")]
@@ -115,7 +111,6 @@ impl Default for Config {
             web: true,
             mariadb: true,
             mariadb_port: 3306,
-            mysql: true,
             database: None,
             tld: "test".into(),
             auto_vhosts: true,
@@ -123,7 +118,7 @@ impl Default for Config {
             listen_lan: false,
             http_port: 80,
             https_port: 443,
-            mysql_port: 3307,
+            mysql_port: None,
             mysql_root_password: String::new(),
             php_cgi_port: 9100,
             php_cgi_workers: 4,
@@ -150,6 +145,11 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Nginx needs php-cgi workers; FrankenPHP runs its own embedded PHP.
+    pub fn uses_php_cgi(&self) -> bool {
+        self.web_server == WebServer::Nginx
+    }
+
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         if !path.exists() {
             let c = Self::default();
@@ -158,16 +158,13 @@ impl Config {
         }
         let text = std::fs::read_to_string(path)?;
         let mut c: Config = toml::from_str(&text)?;
-        // 0.1-0.3: one `database` choice + one `mysql_port` shared by MariaDB/MySQL.
-        // Now both can run side by side, each with its own port.
-        if let Some(old) = c.database.take() {
-            let shared = c.mysql_port;
-            match old.as_str() {
-                "mysql" => c.mariadb_port = if shared == 3306 { 3307 } else { 3306 },
-                _ => {
-                    c.mariadb_port = shared;
-                    c.mysql_port = if shared == 3307 { 3308 } else { 3307 };
-                }
+        // 0.1-0.3: one `database` choice + one `mysql_port` (MySQL support has since been removed)
+        // (0.4-0.5 had a separate MySQL port: just dropped)
+        let legacy_db = c.database.take();
+        let old_port = c.mysql_port.take();
+        if legacy_db.is_some() || old_port.is_some() {
+            if let (Some(_), Some(p)) = (legacy_db, old_port) {
+                c.mariadb_port = p;
             }
             c.save(path)?;
         }
@@ -206,17 +203,16 @@ mod tests {
     }
 
     #[test]
-    fn legacy_database_migrates() {
+    fn legacy_settings_migrate() {
         let dir = std::env::temp_dir().join(format!("rgn-cfg-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("rustagon.toml");
-        std::fs::write(&p, "database = \"mariadb\"\nmysql_port = 3306\n").unwrap();
+        std::fs::write(&p, "database = \"mariadb\"\nmysql_port = 3310\nweb_server = \"apache\"\n").unwrap();
         let c = Config::load(&p).unwrap();
-        assert_eq!((c.mariadb_port, c.mysql_port), (3306, 3307));
-        assert!(!std::fs::read_to_string(&p).unwrap().contains("database ="));
-        std::fs::write(&p, "database = \"mysql\"\nmysql_port = 3306\n").unwrap();
-        let c = Config::load(&p).unwrap();
-        assert_eq!((c.mariadb_port, c.mysql_port), (3307, 3306));
+        assert_eq!(c.mariadb_port, 3310);
+        assert_eq!(c.web_server, WebServer::Nginx);
+        let t = std::fs::read_to_string(&p).unwrap();
+        assert!(!t.contains("database =") && !t.contains("mysql_port"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

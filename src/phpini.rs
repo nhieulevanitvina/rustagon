@@ -135,6 +135,20 @@ fn ext_regex(name: &str) -> Regex {
     .unwrap()
 }
 
+/// Current value of an (uncommented) directive.
+pub fn get_directive(php_dir: &Path, key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(ini_path(php_dir)).ok()?;
+    let re = Regex::new(&format!(r"(?m)^[ \t]*{}[ \t]*=[ \t]*(.*?)[ \t]*$", regex::escape(key))).ok()?;
+    re.captures(&text).map(|c| c[1].trim_matches('"').to_string())
+}
+
+pub fn set_directive_in(php_dir: &Path, key: &str, value: &str) -> Result<()> {
+    let ini = ini_path(php_dir);
+    let text = std::fs::read_to_string(&ini).unwrap_or_default();
+    std::fs::write(&ini, set_directive(&text, key, value))?;
+    Ok(())
+}
+
 /// Extensions present in ext/ and whether they are enabled.
 pub fn list_extensions(php_dir: &Path) -> Result<Vec<(String, bool)>> {
     let text = std::fs::read_to_string(ini_path(php_dir)).unwrap_or_default();

@@ -14,8 +14,12 @@ fn write_marker(dir: &std::path::Path, id: &str, source: &str) {
 }
 
 fn read_marker(dir: &std::path::Path) -> Option<String> {
+    read_marker_key(dir, "id")
+}
+
+fn read_marker_key(dir: &std::path::Path, key: &str) -> Option<String> {
     let t: toml::Table = std::fs::read_to_string(dir.join(MARKER)).ok()?.parse().ok()?;
-    t.get("id")?.as_str().map(str::to_string)
+    t.get(key)?.as_str().map(str::to_string)
 }
 
 fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> Result<()> {
@@ -174,10 +178,9 @@ impl Core {
     fn group_using(&self, kind: &str) -> Option<&'static str> {
         let c = self.cfg();
         match kind {
-            "php" if c.web_server.needs_php_cgi() => Some("web"),
-            "nginx" | "apache" | "frankenphp" if c.web_server.kind() == kind => Some("web"),
+            "php" if c.uses_php_cgi() => Some("web"),
+            "nginx" | "frankenphp" if c.web_server.kind() == kind => Some("web"),
             "mariadb" => Some("mariadb"),
-            "mysql" => Some("mysql"),
             "postgresql" => Some("postgres"),
             "redis" => Some("redis"),
             "mailpit" => Some("mailpit"),
@@ -248,13 +251,12 @@ impl Core {
     // ------------- Package install -------------
 
     pub fn install(&self, id: &str, progress: crate::download::Progress) -> Result<PathBuf> {
-        let entry: Entry = self
-            .catalog
-            .read()
-            .unwrap()
-            .get(id)
-            .cloned()
-            .ok_or_else(|| anyhow!("Package '{id}' is not in catalog.toml"))?;
+        // an id ("php-8.4", "redis-8.2.1") or just a kind ("redis" = newest listed)
+        let entry: Entry = {
+            let cat = self.catalog.read().unwrap();
+            cat.get(id).or_else(|| cat.first_of_kind(id)).cloned()
+        }
+        .ok_or_else(|| anyhow!("Unknown package '{id}' - see `rgn list`"))?;
         let r = catalog::resolve(&entry)?;
         let dir_name = format!("{}-{}", entry.kind, r.version);
         let target = self.paths.bin_kind(&entry.kind).join(&dir_name);
@@ -277,12 +279,6 @@ impl Core {
             return Err(e);
         }
         write_marker(&target, &entry.id, &r.url);
-        // PHP needs a CA bundle for HTTPS (composer, curl) - fetch it along with PHP
-        if matches!(entry.kind.as_str(), "php" | "frankenphp") && self.installed("cacert").is_empty() && entry.id != "cacert" {
-            if let Err(e) = self.install("cacert", &|_, _| {}) {
-                crate::warn!("Could not install the CA bundle: {e:#}");
-            }
-        }
         self.post_install(&entry.kind, &target)?;
         if !self.cfg().selected.contains_key(&entry.kind) {
             self.update_cfg(|c| {
@@ -296,23 +292,39 @@ impl Core {
 
     /// Quick add (like Laragon's): install from a URL or a local zip / file / folder into
     /// bin/<kind>/<kind>-<version>. With `save`, a URL is remembered in catalog.toml.
+    /// Like Laragon: pick a kind and a folder / zip / URL - that's it. The version folder keeps
+    /// the source's own name (folder name, or zip file name without .zip), e.g.
+    /// bin\php\php-8.3.37-Win32-vs16-x64. `name` overrides it.
     pub fn quick_add(
         &self,
         kind: &str,
-        version: &str,
         src: &str,
+        name: Option<&str>,
         save: bool,
         progress: crate::download::Progress,
     ) -> Result<PathBuf> {
         let clean = |s: &str| -> String {
             s.trim().chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')).collect()
         };
-        let (kind, version) = (clean(kind).to_lowercase(), clean(version));
-        if kind.is_empty() || version.is_empty() {
-            anyhow::bail!("Kind and version are required (e.g. kind = postgresql, version = 19.0)");
+        let kind = clean(kind).to_lowercase();
+        if kind.is_empty() {
+            anyhow::bail!("Choose what it is (php, nginx, mariadb, postgresql, ...)");
         }
-        let src = src.trim().trim_matches('"');
-        let dir_name = format!("{kind}-{version}");
+        let src = src.trim().trim_matches('"').trim_end_matches(['\\', '/']);
+        if src.is_empty() {
+            anyhow::bail!("Choose a folder, a .zip file or paste a download URL");
+        }
+        let base = src.rsplit(['/', '\\']).next().unwrap_or(src).split('?').next().unwrap_or(src);
+        let base = base.strip_suffix(".zip").or_else(|| base.strip_suffix(".ZIP")).unwrap_or(base);
+        let mut dir_name = clean(name.filter(|n| !n.trim().is_empty()).unwrap_or(base));
+        if dir_name.is_empty() {
+            dir_name = format!("{kind}-custom");
+        }
+        // keep names recognisable as <kind>-...: "8.3.37" -> "php-8.3.37"
+        if !dir_name.to_lowercase().starts_with(&kind) {
+            dir_name = format!("{kind}-{dir_name}");
+        }
+        let version = dir_name.strip_prefix(&format!("{kind}-")).unwrap_or(&dir_name).to_string();
         let target = self.paths.bin_kind(&kind).join(&dir_name);
         if target.exists() {
             anyhow::bail!("{} already exists - delete it first", target.display());
@@ -358,7 +370,7 @@ impl Core {
                 Entry {
                     id: dir_name.clone(),
                     kind: kind.clone(),
-                    label: format!("{kind} {version} (quick add)"),
+                    label: format!("{kind} {version} (added)"),
                     source: catalog::Source::Url { url: src.to_string(), version: version.clone() },
                     single_file: if is_zip { None } else { Some(fname.clone()) },
                     note: None,
@@ -379,6 +391,7 @@ impl Core {
                     .unwrap_or_else(|| dir.to_path_buf());
                 crate::phpini::ensure_ini(&home, &self.ini_context())?;
             }
+            "heidisql" | "postgresql" => self.sync_heidisql_libs(),
             "composer" => {
                 // composer.bat next to composer.phar
                 std::fs::write(dir.join("composer.bat"), "@php \"%~dp0composer.phar\" %*\r\n")?;
@@ -389,13 +402,12 @@ impl Core {
     }
 
     /// Folder that holds a program's files, found from its executable (robust against zips
-    /// with an extra top folder): php -> dir of php.exe, apache -> parent of bin\httpd.exe.
+    /// with an extra top folder): php -> dir of php.exe.
     pub fn home_of(&self, kind: &str) -> Option<PathBuf> {
         let (name, up) = match kind {
             "php" => ("php", 0),
             "frankenphp" => ("frankenphp", 0),
             "nginx" => ("nginx", 0),
-            "apache" => ("httpd", 1),
             _ => return self.current_dir(kind),
         };
         let exe = self.find_exe(kind, name)?;
@@ -404,6 +416,80 @@ impl Core {
             d = d.parent()?.to_path_buf();
         }
         Some(d)
+    }
+
+    /// PHP version compiled into the active FrankenPHP ("PHP 8.6.0"), from `frankenphp version`;
+    /// cached in the version folder's marker file so it runs only once per install.
+    pub fn frankenphp_php(&self) -> Option<String> {
+        let dir = self.current_dir("frankenphp")?;
+        if let Some(v) = read_marker_key(&dir, "php") {
+            return Some(v);
+        }
+        let exe_path = self.find_exe("frankenphp", "frankenphp")?;
+        let mut cmd = std::process::Command::new(exe_path);
+        cmd.arg("version");
+        crate::platform::hide_window(&mut cmd);
+        let out = cmd.output().ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let v = regex::Regex::new(r"PHP\s+(\d+\.\d+\.\d+)").ok()?.captures(&text)?.get(1)?.as_str().to_string();
+        let v = format!("PHP {v}");
+        let marker = dir.join(MARKER);
+        let mut body = std::fs::read_to_string(&marker).unwrap_or_default();
+        body.push_str(&format!("php = {v:?}\n"));
+        let _ = std::fs::write(marker, body);
+        Some(v)
+    }
+
+    /// HeidiSQL needs libpq*.dll in its own folder to talk to PostgreSQL ("No library selected").
+    /// Copy PostgreSQL's client DLLs next to heidisql.exe (only files it does not have yet).
+    pub fn sync_heidisql_libs(&self) {
+        let (Some(heidi), Some(psql)) = (self.find_exe("heidisql", "heidisql"), self.find_exe("postgresql", "psql")) else {
+            return;
+        };
+        let (hdir, pbin) = (heidi.parent().unwrap().to_path_buf(), psql.parent().unwrap().to_path_buf());
+        if hdir.join("libpq.dll").exists() {
+            return;
+        }
+        let mut n = 0;
+        if let Ok(rd) = std::fs::read_dir(&pbin) {
+            for e in rd.flatten() {
+                let f = e.file_name().to_string_lossy().to_string();
+                if f.to_lowercase().ends_with(".dll") && !hdir.join(&f).exists() && std::fs::copy(e.path(), hdir.join(&f)).is_ok() {
+                    n += 1;
+                }
+            }
+        }
+        if n > 0 {
+            crate::info!("Copied {n} PostgreSQL client DLLs to HeidiSQL - choose libpq.dll in its Library drop-down");
+        }
+    }
+
+    /// Fill the quick lists from the official sources: 4 newest PHP branches, 2-4 recent
+    /// FrankenPHP / Redis / Go / Node releases. Offline: the built-in entries stay.
+    pub fn refresh_online_catalog_blocking(&self) {
+        use catalog::*;
+        let jobs: Vec<(&str, Result<Vec<Entry>>)> = vec![
+            ("frankenphp", github_recent("php/frankenphp", r"(?i)^frankenphp-windows-x86_64\.zip$|Win32-vs\d+-x64\.zip$", 3, "frankenphp", "FrankenPHP")),
+            ("redis", github_recent("redis-windows/redis-windows", r"(?i)^Redis-[\d.]+-Windows-x64-(msys2|cygwin)\.zip$", 2, "redis", "Redis")),
+            ("go", go_recent(2)),
+            ("nodejs", node_recent(2)),
+        ];
+        match online_php_minors() {
+            Ok(m) => self.catalog.write().unwrap().add_php_minors(&m),
+            Err(e) => crate::warn!("PHP release list: {e:#}"),
+        }
+        for (kind, r) in jobs {
+            match r {
+                Ok(list) if !list.is_empty() => self.catalog.write().unwrap().replace_builtin_kind(kind, list),
+                Ok(_) => {}
+                Err(e) => crate::warn!("{kind} release list: {e:#}"),
+            }
+        }
+    }
+
+    pub fn refresh_online_catalog(&self) {
+        let c = self.clone();
+        std::thread::spawn(move || c.refresh_online_catalog_blocking());
     }
 
     pub fn ini_context(&self) -> crate::phpini::IniContext {
@@ -429,7 +515,7 @@ impl Core {
         // Anything you Quick-add under a custom kind (bin/<kind>/<version>) is put on the
         // Terminal PATH too (its folder and its bin/ sub folder).
         const KNOWN: &[&str] = &[
-            "php", "nginx", "apache", "frankenphp", "mariadb", "mysql", "postgresql", "redis", "mailpit", "nodejs",
+            "php", "nginx", "frankenphp", "mariadb", "postgresql", "redis", "mailpit", "nodejs",
             "composer", "go", "git", "heidisql", "adminer", "cacert", "shims",
         ];
         if let Ok(rd) = std::fs::read_dir(self.paths.bin()) {

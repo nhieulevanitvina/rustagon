@@ -5,6 +5,7 @@
 Unicode true
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
+!include "Sections.nsh"
 
 !ifndef VERSION
   !define VERSION "0.1.0"
@@ -87,7 +88,7 @@ Section "Rustagon (required)" SecCore
   WriteRegDWORD HKLM "${UNINST_KEY}" "NoRepair" 1
 SectionEnd
 
-Section "Microsoft Visual C++ Runtime (required by PHP/Apache)" SecVC
+Section "Microsoft Visual C++ Runtime (required by PHP)" SecVC
   ; Skip when the x64 runtime is already installed
   SetRegView 64
   ReadRegDWORD $3 HKLM "SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64" "Installed"
@@ -148,7 +149,7 @@ Section /o "Go (latest stable)" SecGo
   ${EndIf}
 SectionEnd
 
-Section /o "Add php, composer, go, node, mysql... to PATH" SecPath
+Section /o "Add php, composer, go, node, psql... to PATH" SecPath
   DetailPrint "Adding $INSTDIR\bin\shims to PATH..."
   nsExec::ExecToLog '"$INSTDIR\rgn.exe" path-add'
   Pop $0
@@ -164,7 +165,7 @@ SectionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
   !insertmacro MUI_DESCRIPTION_TEXT ${SecCore} "Rustagon app (GUI + rgn command line)."
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecVC} "Runtime required by PHP and Apache on Windows. Skipped automatically if already installed."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecVC} "Runtime required by PHP (PHP 8.6 needs version 14.50+). Unticked when already present."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecStarter} "Optional: download a ready-made set. Leave it off to pick exactly what you want later in the Packages tab."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecGo} "Go toolchain. Folders in www with a go.mod run as Go apps behind https://<name>.test."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecPath} "Add bin\shims to your PATH so php/composer/go/node work in any terminal."
@@ -180,6 +181,15 @@ Function .onInit
   ; Close a running Rustagon before overwriting it
   nsExec::Exec 'taskkill /IM rustagon.exe /F'
   Pop $0
+  ; Nothing is installed by default: untick the VC++ runtime when a recent one is present
+  SetRegView 64
+  ReadRegDWORD $3 HKLM "SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64" "Installed"
+  ReadRegDWORD $4 HKLM "SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64" "Minor"
+  SetRegView 32
+  ${If} $3 == "1"
+  ${AndIf} $4 >= 50
+    !insertmacro UnselectSection ${SecVC}
+  ${EndIf}
 FunctionEnd
 
 Section "Uninstall"
