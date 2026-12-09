@@ -53,20 +53,28 @@ echo $m ? "mailpit OK\n" : "mailpit FAIL\n";
 '@
 
 Step "Nginx + PHP + MariaDB + PostgreSQL + Redis + Mailpit"
-$p = Start-Process $rgn -ArgumentList "up", "--for", "150" -PassThru -NoNewWindow -RedirectStandardOutput "$root\up.log" -RedirectStandardError "$root\up.err"
-$body = WaitHttp "http://demo.test:8080/" 120
+$p = Start-Process $rgn -ArgumentList "up", "--for", "240" -PassThru -NoNewWindow -RedirectStandardOutput "$root\up.log" -RedirectStandardError "$root\up.err"
+# Start All brings services up one after another (Nginx first, PostgreSQL's first init takes a while):
+# poll the page until every service answers, instead of judging the first response
+$wanted = "mariadb OK", "pgsql OK", "redis +PONG", "mailpit OK"
+$body = $null
+for ($i = 0; $i -lt 180; $i += 3) {
+    $body = WaitHttp "http://demo.test:8080/" 3
+    if ($body -and -not ($wanted | Where-Object { $body -notmatch [regex]::Escape($_) })) { break }
+    Start-Sleep 3
+}
 Get-Content "$root\up.log", "$root\up.err" -ErrorAction SilentlyContinue
 if (-not $body) { Fail "http://demo.test:8080 not reachable" }
 Write-Host $body
 $https = curl.exe -sk https://demo.test:8443/
 Write-Host "https: $https"
-foreach ($want in "mariadb OK", "pgsql OK", "redis +PONG", "mailpit OK") {
+foreach ($want in $wanted) {
     if ($body -notmatch [regex]::Escape($want)) { Fail "missing '$want'" }
 }
 if ($https -notmatch "php ") { Fail "HTTPS page" }
 & $rgn db mariadb smoke_m; if ($LASTEXITCODE) { Fail "rgn db mariadb" }
 & $rgn db postgres smoke_p; if ($LASTEXITCODE) { Fail "rgn db postgres" }
-Wait-Process -Id $p.Id -Timeout 200
+Wait-Process -Id $p.Id -Timeout 300
 Write-Host "stopped cleanly"
 
 Step "FrankenPHP (embedded PHP)"
