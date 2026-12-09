@@ -95,6 +95,7 @@ fn main() -> Result<()> {
             for g in &groups {
                 if let Err(e) = services::start_group(&core, g) {
                     eprintln!("ERROR {g}: {e:#}");
+                    rustagon::error!("{g}: {e:#}"); // also in logs/rustagon.log
                 }
             }
             let (tx, rx) = std::sync::mpsc::channel();

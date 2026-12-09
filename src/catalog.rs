@@ -240,7 +240,8 @@ pub fn github_recent(repo: &str, asset: &str, count: usize, kind: &str, label: &
     let json: serde_json::Value =
         serde_json::from_str(&get_text(&format!("https://api.github.com/repos/{repo}/releases?per_page=30"))?)?;
     let re = Regex::new(asset)?;
-    let php = Regex::new(r"PHP\s*v?(\d+\.\d+)")?;
+    // "PHP 8.5" in the release notes - not "FrankenPHP v1.14"
+    let php = Regex::new(r"(?:^|[^A-Za-z])PHP\s+v?([789]\.\d+)")?;
     let mut out = vec![];
     for rel in json.as_array().cloned().unwrap_or_default() {
         if rel["prerelease"].as_bool() == Some(true) || rel["draft"].as_bool() == Some(true) {

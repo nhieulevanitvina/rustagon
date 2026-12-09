@@ -136,6 +136,21 @@ fn shell_spec(id: &str, group: &str, cmd: &str) -> ServiceSpec {
     }
 }
 
+/// PostgreSQL drops Administrator rights when it runs (initdb/pg_ctl/postgres refuse to run
+/// elevated). Folders created by an elevated Rustagon belong to Administrators, so give the
+/// Users group full access or initdb cannot write its data / pg_ctl its log.
+fn grant_users(dir: &Path) {
+    #[cfg(windows)]
+    {
+        let mut c = Command::new("icacls");
+        c.arg(dir).args(["/grant", "*S-1-5-32-545:(OI)(CI)F", "/T", "/Q"]);
+        crate::platform::hide_window(&mut c);
+        let _ = c.output();
+    }
+    #[cfg(not(windows))]
+    let _ = dir;
+}
+
 /// One data folder per PostgreSQL major version (data files are not compatible across majors):
 /// data/postgresql-19, data/postgresql-18 ...
 pub fn pg_data_dir(core: &Core) -> std::path::PathBuf {
@@ -351,6 +366,8 @@ pub fn prepare(core: &Core, group: &str) -> Result<Vec<ServiceSpec>> {
             let data = pg_data_dir(core);
             if !data.join("PG_VERSION").exists() {
                 std::fs::create_dir_all(&data)?;
+                grant_users(&data);
+                grant_users(&p.logs());
                 crate::info!("Initializing PostgreSQL (user postgres, no password)...");
                 run_ok(Command::new(bin.join(exe("initdb"))).args(["-D", &s(&data), "-U", "postgres", "-A", "trust", "-E", "UTF8", "--locale=C"]))?;
                 // Written once - postgresql.conf is yours afterwards

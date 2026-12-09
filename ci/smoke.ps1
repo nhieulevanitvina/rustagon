@@ -17,6 +17,9 @@ Set-Content -Encoding ascii "$root\rustagon.toml" "http_port = 8080`r`nhttps_por
 function Step($name) { Write-Host "`n===== $name =====" -ForegroundColor Cyan }
 function Fail($msg) {
     Write-Host "FAILED: $msg" -ForegroundColor Red
+    foreach ($f in "up.log", "up.err", "up2.log", "up2.err") {
+        if (Test-Path "$root\$f") { Write-Host "--- $f"; Get-Content "$root\$f" -Tail 40 }
+    }
     Get-ChildItem "$root\logs" -ErrorAction SilentlyContinue | ForEach-Object {
         Write-Host "--- $($_.Name)"; Get-Content $_.FullName -Tail 30
     }
