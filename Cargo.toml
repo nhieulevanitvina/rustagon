@@ -1,0 +1,54 @@
+[package]
+name = "rustagon"
+version = "0.1.0"
+edition = "2024"
+description = "Rustagon - môi trường phát triển PHP cục bộ cho Windows (thay thế Laragon), viết bằng Rust"
+license = "MIT"
+build = "build.rs"
+
+[lib]
+name = "rustagon"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rustagon"
+path = "src/main.rs"
+
+[[bin]]
+name = "rgn"
+path = "src/bin/rgn.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+ctrlc = "3"
+eframe = "0.38"
+hex = "0.4"
+rcgen = "0.14"
+regex = "1"
+# native-tls = SChannel trên Windows: dùng kho chứng chỉ của Windows, không cần NASM/CMake khi build
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "native-tls", "json", "system-proxy"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+time = { version = "0.3", features = ["local-offset"] }
+toml = "1"
+tray-icon = "0.28"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+[build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+codegen-units = 4

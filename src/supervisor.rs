@@ -1,0 +1,207 @@
+//! Quản lý tiến trình dịch vụ: khởi động, dừng êm, tự khởi động lại khi crash.
+
+use anyhow::{Result, bail};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+pub struct ServiceSpec {
+    /// Mã tiến trình: "web", "php-cgi-0", "mysql", ...
+    pub id: String,
+    /// Nhóm hiển thị trên GUI: "web", "database", "postgres", "redis", "mailpit"
+    pub group: String,
+    pub exe: PathBuf,
+    pub args: Vec<String>,
+    pub cwd: Option<PathBuf>,
+    pub env: Vec<(String, String)>,
+    pub port: Option<u16>,
+    /// Tự chạy lại khi tiến trình thoát (php-cgi)
+    pub restart: bool,
+    /// Lệnh dừng êm (vd. mysqladmin shutdown, pg_ctl stop, nginx -s quit)
+    pub stop_cmd: Option<(PathBuf, Vec<String>)>,
+}
+
+struct Running {
+    spec: ServiceSpec,
+    child: Child,
+    #[cfg(windows)]
+    job: crate::platform::Job,
+    started: Instant,
+    restarts: u32,
+}
+
+#[derive(Clone, Default)]
+pub struct Supervisor {
+    inner: Arc<Mutex<BTreeMap<String, Running>>>,
+    logs_dir: Arc<Mutex<Option<PathBuf>>>,
+}
+
+impl Supervisor {
+    pub fn new(logs_dir: PathBuf) -> Self {
+        let s = Self::default();
+        *s.logs_dir.lock().unwrap() = Some(logs_dir);
+        s
+    }
+
+    fn launch(&self, spec: &ServiceSpec) -> Result<Running> {
+        if !spec.exe.is_file() {
+            bail!("Không tìm thấy {}", spec.exe.display());
+        }
+        let log_path = self
+            .logs_dir
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(std::env::temp_dir)
+            .join(format!("{}.log", spec.id));
+        let out = std::fs::OpenOptions::new().create(true).append(true).open(&log_path)?;
+        let err = out.try_clone()?;
+        let mut cmd = Command::new(&spec.exe);
+        cmd.args(&spec.args).stdin(Stdio::null()).stdout(out).stderr(err);
+        if let Some(c) = &spec.cwd {
+            cmd.current_dir(c);
+        }
+        for (k, v) in &spec.env {
+            cmd.env(k, v);
+        }
+        crate::platform::hide_window(&mut cmd);
+        let child = cmd.spawn().map_err(|e| anyhow::anyhow!("Không chạy được {}: {e}", spec.exe.display()))?;
+        #[cfg(windows)]
+        let job = {
+            let j = crate::platform::Job::new()?;
+            j.assign(&child);
+            j
+        };
+        Ok(Running {
+            spec: spec.clone(),
+            child,
+            #[cfg(windows)]
+            job,
+            started: Instant::now(),
+            restarts: 0,
+        })
+    }
+
+    pub fn start(&self, spec: ServiceSpec) -> Result<()> {
+        if self.is_running(&spec.id) {
+            return Ok(());
+        }
+        if let Some(p) = spec.port {
+            if !crate::platform::port_free(p) {
+                bail!(
+                    "Port {p} đang bị chương trình khác chiếm (Laragon/XAMPP/IIS/Skype?). Tắt chương trình đó hoặc đổi port trong Cài đặt."
+                );
+            }
+        }
+        let r = self.launch(&spec)?;
+        crate::info!("▶ {} (pid {})", spec.id, r.child.id());
+        self.inner.lock().unwrap().insert(spec.id.clone(), r);
+        Ok(())
+    }
+
+    pub fn is_running(&self, id: &str) -> bool {
+        let mut m = self.inner.lock().unwrap();
+        match m.get_mut(id) {
+            Some(r) => matches!(r.child.try_wait(), Ok(None)),
+            None => false,
+        }
+    }
+
+    pub fn group_running(&self, group: &str) -> bool {
+        let ids: Vec<String> = self
+            .inner
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|r| r.spec.group == group)
+            .map(|r| r.spec.id.clone())
+            .collect();
+        ids.iter().any(|id| self.is_running(id))
+    }
+
+    pub fn stop(&self, id: &str) {
+        let r = self.inner.lock().unwrap().remove(id);
+        let Some(mut r) = r else { return };
+        if let Some((exe, args)) = &r.spec.stop_cmd {
+            let mut c = Command::new(exe);
+            c.args(args);
+            crate::platform::hide_window(&mut c);
+            let _ = c.status();
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(15) {
+                if !matches!(r.child.try_wait(), Ok(None)) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+        #[cfg(windows)]
+        r.job.kill();
+        let _ = r.child.kill();
+        let _ = r.child.wait();
+        crate::info!("■ {id}");
+    }
+
+    pub fn stop_group(&self, group: &str) {
+        let ids: Vec<String> = self
+            .inner
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|r| r.spec.group == group)
+            .map(|r| r.spec.id.clone())
+            .collect();
+        // Dừng web server trước php-cgi
+        for id in ids.iter().filter(|i| !i.starts_with("php-cgi")) {
+            self.stop(id);
+        }
+        for id in ids.iter().filter(|i| i.starts_with("php-cgi")) {
+            self.stop(id);
+        }
+    }
+
+    pub fn stop_all(&self) {
+        let groups: Vec<String> = self.inner.lock().unwrap().values().map(|r| r.spec.group.clone()).collect();
+        for g in groups {
+            self.stop_group(&g);
+        }
+    }
+
+    /// Gọi định kỳ (~1s): khởi động lại tiến trình `restart=true` đã thoát,
+    /// báo lỗi tiến trình khác chết bất thường.
+    pub fn tick(&self) {
+        let mut m = self.inner.lock().unwrap();
+        let mut dead = vec![];
+        for (id, r) in m.iter_mut() {
+            if let Ok(Some(status)) = r.child.try_wait() {
+                dead.push((id.clone(), status.code()));
+            }
+        }
+        for (id, code) in dead {
+            let r = m.remove(&id).unwrap();
+            if r.spec.restart && r.restarts < 1000 {
+                // php-cgi thoát sau N request là bình thường → chạy lại ngay
+                match self.launch(&r.spec) {
+                    Ok(mut nr) => {
+                        nr.restarts = r.restarts + 1;
+                        m.insert(id, nr);
+                    }
+                    Err(e) => crate::error!("Không khởi động lại được {id}: {e}"),
+                }
+            } else {
+                let lived = r.started.elapsed().as_secs();
+                crate::error!(
+                    "{id} đã dừng (exit {:?}) sau {lived}s — xem logs/{id}.log",
+                    code
+                );
+            }
+        }
+    }
+
+    pub fn running_ids(&self) -> Vec<String> {
+        self.inner.lock().unwrap().keys().cloned().collect()
+    }
+}

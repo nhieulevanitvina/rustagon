@@ -1,0 +1,65 @@
+name: build-windows
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --lib
+
+      - name: Build release
+        run: cargo build --release
+
+      - name: Version
+        id: ver
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Installer (NSIS)
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) { choco install nsis -y --no-progress }
+          $env:Path += ";C:\Program Files (x86)\NSIS"
+          New-Item -ItemType Directory -Force dist | Out-Null
+          makensis /DVERSION=${{ steps.ver.outputs.version }} installer\rustagon.nsi
+
+      - name: Portable zip
+        shell: pwsh
+        run: |
+          $p = "dist\Rustagon-${{ steps.ver.outputs.version }}-portable"
+          New-Item -ItemType Directory -Force $p\www | Out-Null
+          Copy-Item target\release\rustagon.exe, target\release\rgn.exe, README.md $p
+          Compress-Archive -Path "$p\*" -DestinationPath "$p.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustagon-windows
+          path: |
+            dist/*.exe
+            dist/*.zip
+
+      - name: GitHub Release (khi push tag v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.exe
+            dist/*.zip
