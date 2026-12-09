@@ -16,13 +16,12 @@ Set-Content -Encoding ascii "$root\rustagon.toml" "http_port = 8080`r`nhttps_por
 
 function Step($name) { Write-Host "`n===== $name =====" -ForegroundColor Cyan }
 function Fail($msg) {
-    Write-Host "FAILED: $msg" -ForegroundColor Red
-    foreach ($f in "up.log", "up.err", "up2.log", "up2.err") {
-        if (Test-Path "$root\$f") { Write-Host "--- $f"; Get-Content "$root\$f" -Tail 40 }
-    }
+    # logs\ (also uploaded as the smoke-logs artifact) holds up.log/up.err and smoke-result.txt
     Get-ChildItem "$root\logs" -ErrorAction SilentlyContinue | ForEach-Object {
         Write-Host "--- $($_.Name)"; Get-Content $_.FullName -Tail 30
     }
+    # last line of the job output = the reason
+    Write-Host "`nFAILED: $msg" -ForegroundColor Red
     exit 1
 }
 function WaitHttp($url, $secs) {
@@ -52,10 +51,19 @@ $m = @fsockopen("127.0.0.1", 1025, $n, $s, 3);
 echo $m ? "mailpit OK\n" : "mailpit FAIL\n";
 '@
 
+# Every check runs; all results are collected, written to logs\smoke-result.txt (part of the
+# smoke-logs artifact) and summarised at the end - one CI run shows everything that is wrong.
+$failures = New-Object System.Collections.Generic.List[string]
+$result = Join-Path $root "logs\smoke-result.txt"
+function Note($text) { Write-Host $text; Add-Content -Encoding utf8 $result $text }
+function Check($ok, $what) {
+    if ($ok) { Note "PASS  $what" } else { Note "FAIL  $what"; $failures.Add($what) }
+}
+
 Step "Nginx + PHP + MariaDB + PostgreSQL + Redis + Mailpit"
-$p = Start-Process $rgn -ArgumentList "up", "--for", "240" -PassThru -NoNewWindow -RedirectStandardOutput "$root\up.log" -RedirectStandardError "$root\up.err"
-# Start All brings services up one after another (Nginx first, PostgreSQL's first init takes a while):
-# poll the page until every service answers, instead of judging the first response
+New-Item -ItemType Directory -Force "$root\logs" | Out-Null
+$p = Start-Process $rgn -ArgumentList "up", "--for", "240" -PassThru -NoNewWindow -RedirectStandardOutput "$root\logs\up.log" -RedirectStandardError "$root\logs\up.err"
+# Start All brings services up one after another: poll until every service answers
 $wanted = "mariadb OK", "pgsql OK", "redis +PONG", "mailpit OK"
 $body = $null
 for ($i = 0; $i -lt 180; $i += 3) {
@@ -63,29 +71,36 @@ for ($i = 0; $i -lt 180; $i += 3) {
     if ($body -and -not ($wanted | Where-Object { $body -notmatch [regex]::Escape($_) })) { break }
     Start-Sleep 3
 }
-Get-Content "$root\up.log", "$root\up.err" -ErrorAction SilentlyContinue
-if (-not $body) { Fail "http://demo.test:8080 not reachable" }
-Write-Host $body
-$https = curl.exe -sk https://demo.test:8443/
-Write-Host "https: $https"
-foreach ($want in $wanted) {
-    if ($body -notmatch [regex]::Escape($want)) { Fail "missing '$want'" }
-}
-if ($https -notmatch "php ") { Fail "HTTPS page" }
-& $rgn db mariadb smoke_m; if ($LASTEXITCODE) { Fail "rgn db mariadb" }
-& $rgn db postgres smoke_p; if ($LASTEXITCODE) { Fail "rgn db postgres" }
-Wait-Process -Id $p.Id -Timeout 300
-Write-Host "stopped cleanly"
+Note "--- page (http):`n$body"
+Check ($null -ne $body) "web page http://demo.test:8080"
+foreach ($want in $wanted) { Check ($body -match [regex]::Escape($want)) "page shows '$want'" }
+$https = (curl.exe -sk https://demo.test:8443/ 2>&1) -join "`n"
+Note "--- page (https):`n$https"
+Check ($https -match "php ") "HTTPS page https://demo.test:8443"
+$out = (& $rgn db mariadb smoke_m 2>&1) -join "`n"; $code = $LASTEXITCODE
+Note "--- rgn db mariadb (exit $code):`n$out"
+Check ($code -eq 0) "rgn db mariadb"
+$out = (& $rgn db postgres smoke_p 2>&1) -join "`n"; $code = $LASTEXITCODE
+Note "--- rgn db postgres (exit $code):`n$out"
+Check ($code -eq 0) "rgn db postgres"
+$stopped = $true
+try { Wait-Process -Id $p.Id -Timeout 300 -ErrorAction Stop } catch { $stopped = $false; Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+Check $stopped "rgn up --for stops by itself"
 
 Step "FrankenPHP (embedded PHP)"
-& $rgn install frankenphp
-if ($LASTEXITCODE) { Fail "install frankenphp" }
-& $rgn web frankenphp
-$p = Start-Process $rgn -ArgumentList "up", "web", "--for", "60" -PassThru -NoNewWindow -RedirectStandardOutput "$root\up2.log" -RedirectStandardError "$root\up2.err"
-$body = WaitHttp "http://demo.test:8080/" 50
-Get-Content "$root\up2.log", "$root\up2.err" -ErrorAction SilentlyContinue
-if (-not $body -or $body -notmatch "php ") { Fail "FrankenPHP page" }
-Write-Host $body
-Wait-Process -Id $p.Id -Timeout 100
+$out = (& $rgn install frankenphp 2>&1) -join "`n"; $code = $LASTEXITCODE
+Note "--- rgn install frankenphp (exit $code):`n$out"
+Check ($code -eq 0) "install FrankenPHP"
+if ($code -eq 0) {
+    & $rgn web frankenphp
+    $p = Start-Process $rgn -ArgumentList "up", "web", "--for", "60" -PassThru -NoNewWindow -RedirectStandardOutput "$root\logs\up2.log" -RedirectStandardError "$root\logs\up2.err"
+    $body = WaitHttp "http://demo.test:8080/" 50
+    Note "--- FrankenPHP page:`n$body"
+    Check ($body -match "php ") "FrankenPHP page"
+    try { Wait-Process -Id $p.Id -Timeout 100 -ErrorAction Stop } catch { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+}
 
+Step "Summary"
+Get-Content $result | Select-String "^(PASS|FAIL)" | ForEach-Object { Write-Host $_ }
+if ($failures.Count -gt 0) { Fail ($failures -join "; ") }
 Write-Host "`nALL SMOKE TESTS PASSED" -ForegroundColor Green
