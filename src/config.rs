@@ -27,7 +27,7 @@ impl WebServer {
             WebServer::FrankenPHP => "FrankenPHP",
         }
     }
-    /// Nginx/Apache cần php-cgi; FrankenPHP nhúng sẵn PHP.
+    /// Nginx/Apache need php-cgi; FrankenPHP embeds PHP.
     pub fn needs_php_cgi(self) -> bool {
         !matches!(self, WebServer::FrankenPHP)
     }
@@ -54,7 +54,7 @@ impl Database {
         match self {
             Database::MariaDB => "MariaDB",
             Database::MySQL => "MySQL",
-            Database::None => "(không dùng)",
+            Database::None => "(none)",
         }
     }
 }
@@ -64,7 +64,7 @@ impl Database {
 pub struct Config {
     pub web_server: WebServer,
     pub database: Database,
-    /// Đuôi domain cho virtual host tự động: blog → blog.test
+    /// TLD for auto virtual hosts: blog -> blog.test
     pub tld: String,
     pub auto_vhosts: bool,
     pub ssl: bool,
@@ -73,7 +73,7 @@ pub struct Config {
     pub mysql_port: u16,
     pub mysql_root_password: String,
     pub php_cgi_port: u16,
-    /// php-cgi trên Windows xử lý 1 request/lần → chạy nhiều worker.
+    /// php-cgi on Windows handles one request at a time -> run several workers.
     pub php_cgi_workers: u8,
     pub postgres: bool,
     pub postgres_port: u16,
@@ -82,13 +82,44 @@ pub struct Config {
     pub mailpit: bool,
     pub mailpit_smtp_port: u16,
     pub mailpit_ui_port: u16,
-    /// Phiên bản đang dùng của từng loại: "php" → "php-8.4.15"
+    /// First port handed to app sites (Go apps get PORT=8100, 8101, ...)
+    pub app_port_start: u16,
+    /// Active version per kind: "php" -> "php-8.4.15"
     pub selected: BTreeMap<String, String>,
     pub start_all_on_launch: bool,
     pub start_minimized: bool,
     pub close_to_tray: bool,
-    /// Thư mục www khác (để trống = <root>/www)
+    /// Custom www folder (empty = <root>/www)
     pub document_root: Option<String>,
+    /// Extra domains for your own vhosts: added to the hosts file and the SSL certificate
+    pub extra_domains: Vec<String>,
+    /// Keep tool caches/global installs inside the Rustagon folder
+    /// (GOPATH, GOCACHE, COMPOSER_HOME, npm cache/prefix...) instead of your user profile
+    pub isolate: bool,
+    /// Extra environment variables for every service, app, process and the Terminal
+    pub env: BTreeMap<String, String>,
+    /// Extra command-line arguments per service:
+    /// keys = web, php-cgi, database, postgres, redis, mailpit
+    pub extra_args: BTreeMap<String, Vec<String>>,
+    /// Background processes (like Laragon's Procfile): queue workers, vite, schedulers...
+    #[serde(rename = "process")]
+    pub processes: Vec<Process>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Process {
+    pub name: String,
+    pub cmd: String,
+    /// Working folder, relative to the Rustagon folder (e.g. "www/erp") or absolute
+    #[serde(default)]
+    pub cwd: Option<String>,
+    /// Start with Start All (default true)
+    #[serde(default = "yes")]
+    pub autostart: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Default for Config {
@@ -112,11 +143,17 @@ impl Default for Config {
             mailpit: true,
             mailpit_smtp_port: 1025,
             mailpit_ui_port: 8025,
+            app_port_start: 8100,
             selected: BTreeMap::new(),
             start_all_on_launch: false,
             start_minimized: false,
             close_to_tray: true,
             document_root: None,
+            extra_domains: vec![],
+            isolate: true,
+            env: BTreeMap::new(),
+            extra_args: BTreeMap::new(),
+            processes: vec![],
         }
     }
 }
@@ -134,7 +171,7 @@ impl Config {
 
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
         let text = format!(
-            "# Cấu hình Rustagon — có thể sửa tay, khởi động lại Rustagon để áp dụng\n{}",
+            "# Rustagon settings - you may edit by hand; restart Rustagon to apply\n{}",
             toml::to_string_pretty(self)?
         );
         std::fs::write(path, text)?;
@@ -147,7 +184,13 @@ mod tests {
     use super::*;
     #[test]
     fn roundtrip_and_partial() {
-        let c: Config = toml::from_str("web_server = \"frankenphp\"\nredis = true\n").unwrap();
+        let c: Config = toml::from_str(
+            "web_server = \"frankenphp\"\nredis = true\n[extra_args]\nmailpit = [\"--max\", \"500\"]\n[[process]]\nname = \"queue\"\ncmd = \"php artisan queue:work\"\ncwd = \"www/erp\"\n",
+        )
+        .unwrap();
+        assert_eq!(c.processes[0].name, "queue");
+        assert!(c.processes[0].autostart);
+        assert_eq!(c.extra_args["mailpit"], vec!["--max", "500"]);
         assert_eq!(c.web_server, WebServer::FrankenPHP);
         assert!(c.redis);
         assert_eq!(c.tld, "test");

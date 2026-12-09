@@ -1,11 +1,11 @@
-//! rgn — giao diện dòng lệnh của Rustagon.
+//! rgn - Rustagon command line interface.
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use rustagon::{Core, paths::Paths, quickapp, services};
 
 #[derive(Parser)]
-#[command(name = "rgn", version, about = "Rustagon CLI — môi trường dev PHP cục bộ")]
+#[command(name = "rgn", version, about = "Rustagon CLI - local PHP development environment")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -13,27 +13,41 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Chạy dịch vụ ở foreground (Ctrl+C để dừng). Không ghi nhóm = tất cả.
+    /// Run services in the foreground (Ctrl+C to stop). No group = all.
     Up { groups: Vec<String> },
-    /// Trạng thái + phiên bản đang dùng
+    /// Status and active versions
     Status,
-    /// Sinh lại cấu hình vhost/SSL/hosts
+    /// Regenerate vhost/SSL/hosts config
     Sync,
-    /// Danh sách gói trong catalog và bản đã cài
+    /// List catalog packages and installed versions
     List,
-    /// Tải & cài gói: rgn install php-8.4 nginx-stable mariadb-11.4 composer
+    /// Download & install: rgn install php-8.4 nginx-stable mariadb-11.4 composer
     Install { ids: Vec<String> },
-    /// Chọn phiên bản: rgn use php php-8.3.20
+    /// Quick add any version from a URL, local zip or folder:
+    /// rgn add postgresql 19.0 https://get.enterprisedb.com/postgresql/postgresql-19.0-3-windows-x64-binaries.zip --save
+    Add {
+        kind: String,
+        version: String,
+        source: String,
+        /// Remember the URL in catalog.toml
+        #[arg(long)]
+        save: bool,
+    },
+    /// Stop auto-generating a site's vhost and copy it to etc/<server>/sites/ for you to edit
+    Eject { site: String },
+    /// Show config files / logs of a service: web, database, postgres, redis, mailpit, apps, procs
+    Config { group: String },
+    /// Select a version: rgn use php php-8.3.20
     Use { kind: String, version: String },
-    /// Tạo project: rgn new laravel blog | filament | wordpress | symfony | blank
+    /// Create a project: rgn new laravel blog | filament | wordpress | symfony | go | blank
     New { template: String, name: String },
-    /// Bật/tắt extension PHP: rgn ext on redis
+    /// Enable/disable a PHP extension: rgn ext on redis
     Ext { action: String, name: String },
-    /// Cài Root CA của Rustagon vào Windows (HTTPS không cảnh báo)
+    /// Trust the Rustagon Root CA in Windows (no HTTPS warnings)
     TrustCa,
-    /// Thêm bin\shims vào PATH của user
+    /// Add bin\shims to the user PATH
     PathAdd,
-    /// (nội bộ) ghi file hosts — được gọi với quyền Administrator
+    /// (internal) write the hosts file - invoked elevated
     #[command(hide = true)]
     HostsApply { file: String },
 }
@@ -55,14 +69,14 @@ fn main() -> Result<()> {
             };
             for g in &groups {
                 if let Err(e) = services::start_group(&core, g) {
-                    eprintln!("✖ {g}: {e:#}");
+                    eprintln!("ERROR {g}: {e:#}");
                 }
             }
             let (tx, rx) = std::sync::mpsc::channel();
             ctrlc::set_handler(move || {
                 let _ = tx.send(());
             })?;
-            println!("Đang chạy. Nhấn Ctrl+C để dừng tất cả…");
+            println!("Running. Press Ctrl+C to stop everything...");
             loop {
                 if rx.recv_timeout(std::time::Duration::from_secs(1)).is_ok() {
                     break;
@@ -73,22 +87,25 @@ fn main() -> Result<()> {
         }
         Cmd::Status => {
             let c = core.cfg();
-            println!("Thư mục gốc : {}", core.paths.root.display());
+            println!("Root folder : {}", core.paths.root.display());
             println!("Web server  : {}", c.web_server.label());
             println!("Database    : {}", c.database.label());
-            for kind in ["php", c.web_server.kind(), c.database.kind().unwrap_or("-"), "composer", "nodejs"] {
+            for kind in ["php", c.web_server.kind(), c.database.kind().unwrap_or("-"), "composer", "nodejs", "go"] {
                 let cur = core.current_dir(kind).and_then(|d| d.file_name().map(|n| n.to_string_lossy().to_string()));
-                println!("  {kind:<11}: {}", cur.unwrap_or_else(|| "(chưa cài)".into()));
+                println!("  {kind:<11}: {}", cur.unwrap_or_else(|| "(not installed)".into()));
             }
-            let sites = rustagon::vhost::detect_sites(&core.www(), &c.tld);
+            let sites = rustagon::vhost::site_list(&core);
             println!("Sites ({}):", sites.len());
             for s in sites {
-                println!("  {}  →  {}", s.domain, s.root.display());
+                match &s.app {
+                    Some(a) => println!("  {}  ->  {} app on 127.0.0.1:{} ({})", s.domain, a.kind, a.port, a.cmd),
+                    None => println!("  {}  ->  {}", s.domain, s.root.display()),
+                }
             }
         }
         Cmd::Sync => {
             let s = rustagon::vhost::sync(&core, true)?;
-            println!("✔ {} site", s.len());
+            println!("OK: {} site(s)", s.len());
         }
         Cmd::List => {
             let cat = core.catalog.read().unwrap().clone();
@@ -99,30 +116,62 @@ fn main() -> Result<()> {
         }
         Cmd::Install { ids } => {
             if ids.is_empty() {
-                bail!("Ví dụ: rgn install php-8.4 nginx-stable mariadb-11.4 composer cacert adminer mailpit");
+                bail!("Example: rgn install php-8.4 nginx-stable mariadb-11.4 composer cacert adminer mailpit");
             }
+            use std::io::IsTerminal;
+            // In a terminal: one updating line. Otherwise (e.g. the installer log): a line every ~10%.
+            let tty = std::io::stderr().is_terminal();
+            let mut failed = vec![];
             for id in ids {
+                println!("==> Installing {id}");
                 let last = std::sync::Mutex::new(0u64);
-                core.install(&id, &|done, total| {
+                let r = core.install(&id, &|done, total| {
                     let mut l = last.lock().unwrap();
-                    if done - *l > 2_000_000 || Some(done) == total {
+                    let step = match (tty, total) {
+                        (true, _) => 1_000_000,
+                        (false, Some(t)) => (t / 10).max(1_000_000),
+                        (false, None) => 10_000_000,
+                    };
+                    if done - *l >= step || Some(done) == total {
                         *l = done;
-                        match total {
-                            Some(t) => eprint!("\r  {:.1}/{:.1} MB", done as f64 / 1e6, t as f64 / 1e6),
-                            None => eprint!("\r  {:.1} MB", done as f64 / 1e6),
-                        }
+                        let msg = match total {
+                            Some(t) => format!("  {:.1} / {:.1} MB", done as f64 / 1e6, t as f64 / 1e6),
+                            None => format!("  {:.1} MB", done as f64 / 1e6),
+                        };
+                        if tty { eprint!("\r{msg}   ") } else { println!("{msg}") }
                     }
-                })?;
-                eprintln!();
+                });
+                if tty {
+                    eprintln!();
+                }
+                if let Err(e) = r {
+                    println!("ERROR {id}: {e:#}");
+                    failed.push(id);
+                }
+            }
+            if !failed.is_empty() {
+                bail!("Failed: {} - retry from the Packages tab or `rgn install`", failed.join(", "));
             }
         }
         Cmd::Use { kind, version } => core.use_version(&kind, &version)?,
+        Cmd::Add { kind, version, source, save } => {
+            core.quick_add(&kind, &version, &source, save, &|_, _| {})?;
+        }
+        Cmd::Eject { site } => {
+            let p = rustagon::vhost::eject_site(&core, &site)?;
+            println!("OK: edit {} then run `rgn sync` / Reload", p.display());
+        }
+        Cmd::Config { group } => {
+            for (label, path) in services::config_files(&core, &group) {
+                println!("{:<50} {}{}", label, path.display(), if path.exists() { "" } else { "  (not created yet)" });
+            }
+        }
         Cmd::New { template, name } => {
-            let tpl = quickapp::Template::parse(&template).ok_or_else(|| anyhow::anyhow!("Template: laravel | filament | wordpress | symfony | blank"))?;
+            let tpl = quickapp::Template::parse(&template).ok_or_else(|| anyhow::anyhow!("Template: laravel | filament | wordpress | symfony | go | blank"))?;
             let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let d2 = done.clone();
             let c2 = core.clone();
-            core.spawn_task(format!("Tạo {name}"), move |t| {
+            core.spawn_task(format!("Create {name}"), move |t| {
                 let r = quickapp::create(&c2, t, tpl, &name);
                 d2.store(true, std::sync::atomic::Ordering::SeqCst);
                 r
@@ -139,17 +188,17 @@ fn main() -> Result<()> {
         Cmd::Ext { action, name } => {
             let dir = core.require_dir("php")?;
             rustagon::phpini::set_extension(&dir, &name, matches!(action.as_str(), "on" | "enable" | "1"))?;
-            println!("✔ {name}: {action} (khởi động lại web server để áp dụng)");
+            println!("OK {name}: {action} (restart the web server to apply)");
         }
         Cmd::TrustCa => {
             rustagon::ssl::ensure_ca(&core.paths.ssl())?;
             rustagon::platform::trust_ca(&rustagon::ssl::files(&core.paths.ssl()).ca_cert)?;
-            println!("✔ Đã cài Root CA");
+            println!("OK: Root CA trusted");
         }
         Cmd::PathAdd => {
             core.write_shims()?;
             rustagon::platform::add_to_user_path(&core.paths.shims())?;
-            println!("✔ Đã thêm {} vào PATH (mở terminal mới)", core.paths.shims().display());
+            println!("OK: added {} to PATH (open a new terminal)", core.paths.shims().display());
         }
         Cmd::HostsApply { .. } => unreachable!(),
     }

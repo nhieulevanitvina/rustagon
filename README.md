@@ -1,82 +1,201 @@
-# 🦀 Rustagon
+# Rustagon
 
-Môi trường phát triển PHP cục bộ cho **Windows**, viết bằng **Rust**: một ứng dụng thay thế Laragon, không có popup nhắc license, và hỗ trợ thêm **FrankenPHP**.
+A local PHP development environment for **Windows**, written in **Rust**: a Laragon-style app without license pop-ups, with **FrankenPHP** support on top.
 
-- Một file `rustagon.exe` (GUI + icon khay hệ thống) và `rgn.exe` (CLI)
-- Portable giống Laragon: mọi thứ nằm trong `C:\Rustagon`, chép sang máy khác vẫn chạy
 ![Rustagon](assets/screenshot.png)
 
-- Tải các thành phần **mới nhất từ nguồn chính thức** (windows.php.net, nginx.org, archive.mariadb.org, GitHub releases…)
+- `rustagon.exe` (GUI + system tray icon) and `rgn.exe` (command line)
+- Portable like Laragon: everything lives in one folder (e.g. `D:\Rustagon`); copy it to another PC and it still works
+- Downloads the **latest components from official sources** (windows.php.net, nginx.org, archive.mariadb.org, GitHub releases...)
 
-## Tính năng (so với Laragon)
+## Features
 
 | Laragon | Rustagon |
 |---|---|
-| Start All / Stop All, icon khay hệ thống | ✔ (bấm X thì thu xuống khay) |
-| Apache / Nginx | ✔ Apache (Apache Lounge) / Nginx, **+ FrankenPHP** (Caddy + PHP nhúng, có worker mode) |
-| Chuyển phiên bản PHP | ✔ PHP 8.1 → 8.5 (NTS x64), cài nhiều bản song song |
-| Bật/tắt extension PHP | ✔ Tick chọn ở tab PHP |
-| MySQL / MariaDB | ✔ Tự khởi tạo dữ liệu, user `root` không mật khẩu (đổi được) |
-| PostgreSQL, Redis | ✔ (bật ở Cài đặt) |
-| Mail Catcher | ✔ Mailpit (`php.ini` tự trỏ SMTP về Mailpit) |
-| Auto Virtual Hosts `*.test` | ✔ Mỗi thư mục trong `www\` → `<tên>.test`, tự nhận `public\` |
-| SSL tự động | ✔ Root CA riêng + chứng chỉ chứa mọi domain, tự cấp lại khi thêm site |
-| Sửa file `hosts` | ✔ Tự động (hỏi quyền Admin qua UAC khi cần) |
-| Quick App | ✔ Laravel, **Laravel + Filament**, WordPress, Symfony, Blank (tự tạo DB + vhost) |
-| Terminal có sẵn PATH | ✔ Windows Terminal/cmd với php, composer, node, mysql, git |
-| Thêm vào PATH hệ thống | ✔ Qua `bin\shims` (php.cmd, composer.cmd…), tự trỏ theo phiên bản đang chọn |
-| HeidiSQL | ✔ Tải ở tab Gói; nếu chưa có thì nút Database mở Adminer |
-| Bộ cài `.exe` | ✔ NSIS: cài VC++ Runtime, tải bộ khởi đầu, PATH, shortcut, chạy cùng Windows |
-| — | ✔ CLI `rgn`, catalog gói sửa được (`catalog.toml`) |
+| Start All / Stop All, tray icon | Yes (the close button hides to the tray) |
+| Apache / Nginx | Apache (Apache Lounge) / Nginx, **plus FrankenPHP** (Caddy + embedded PHP, worker mode) |
+| Switch PHP versions | PHP 8.1 - 8.5 (NTS x64), several versions side by side |
+| PHP extensions on/off | Checkboxes in the PHP tab |
+| MySQL / MariaDB | Data folder initialized automatically, user `root` with empty password (configurable) |
+| PostgreSQL, Redis | Yes (enable in Settings) |
+| Mail catcher | Mailpit (`php.ini` SMTP points to Mailpit automatically) |
+| Auto Virtual Hosts `*.test` | Each folder in `www\` becomes `<name>.test`; `public\` is detected |
+| Automatic SSL | Private Root CA + one certificate for every domain, re-issued when sites change |
+| Hosts file | Updated automatically (UAC prompt when admin rights are needed) |
+| Quick App | Laravel, **Laravel + Filament**, WordPress, Symfony, Blank (creates DB + vhost) |
+| Terminal with tools on PATH | Windows Terminal/cmd with php, composer, node, mysql, git |
+| Add to system PATH | Through `bin\shims` (php.cmd, composer.cmd...), always pointing at the selected version |
+| - | **Go**: toolchain from go.dev + Go apps served at `https://<name>.test` (reverse proxy, auto `go run`) |
+| HeidiSQL | Available in Packages; the Database button opens Adminer when HeidiSQL is missing |
+| Installer | NSIS: VC++ runtime, starter pack download, PATH, shortcuts, start with Windows |
+| Quick add (`usr/packages.conf`) | Quick add any version from a URL, local zip or folder (GUI + `rgn add`), remembered in `catalog.toml` |
+| Procfile | `[[process]]` in `rustagon.toml` (queue workers, vite, schedulers...) |
+| - | Every service has its own config files that Rustagon never overwrites (see below) |
+| - | Manual vhosts: turn off auto vhost per folder, write your own (webhosting style) |
+| - | Clean machine: Go/Composer/npm caches and global tools kept inside the Rustagon folder |
+| - | `rgn` CLI |
 
-## Cài đặt
+## Install
 
-**Cách 1: dùng bộ cài.** Chạy `Rustagon-Setup-x.y.z.exe` (build theo hướng dẫn bên dưới, hoặc tải từ GitHub Releases nếu bạn đẩy repo lên GitHub). Bộ cài sẽ:
-1. Cài vào `C:\Rustagon`
-2. Cài Microsoft Visual C++ Redistributable (PHP và Apache bắt buộc phải có)
-3. Tải sẵn PHP 8.4, Nginx, MariaDB 11.4, Composer, Adminer, Mailpit và CA bundle
-4. Thêm `C:\Rustagon\bin\shims` vào PATH
+**Installer:** run `Rustagon-Setup-x.y.z.exe`. It will:
+1. Install into `C:\Rustagon`
+2. Install the Microsoft Visual C++ Runtime if it is missing (PHP and Apache need it)
+3. Download PHP 8.4, Nginx, MariaDB 11.4, Composer, Adminer, Mailpit and a CA bundle
+4. Add `C:\Rustagon\bin\shims` to your PATH
 
-**Cách 2: dùng bản portable.** Giải nén zip vào thư mục bất kỳ, chạy `rustagon.exe`, rồi bấm **"Tải bộ khởi đầu"**.
+**Portable:** unzip anywhere, run `rustagon.exe`, then click **"Download starter pack"**. Make sure the VC++ Runtime is installed: https://aka.ms/vc14/vc_redist.x64.exe
 
-Lần đầu dùng HTTPS: vào **Cài đặt → 🔒 Cài Root CA vào Windows** và bấm *Yes*. Từ đó Chrome, Edge (và Firefox, khi `security.enterprise_roots.enabled` đang bật) sẽ tin các trang `https://*.test`.
+First time you use HTTPS: open **Settings > Trust Root CA in Windows** and click *Yes*. Chrome and Edge then trust `https://*.test`. Firefox does too when `security.enterprise_roots.enabled` is on.
 
-## Build từ mã nguồn
+Stop Laragon/XAMPP before you Start, or ports 80/443/3306 will be busy.
 
-### Trên Windows
-```powershell
-# Cài Rust (MSVC) từ https://rustup.rs, cùng Visual Studio Build Tools (C++)
-winget install NSIS.NSIS        # nếu muốn đóng gói bộ cài
-.\build.ps1                     # → dist\Rustagon-Setup-0.1.0.exe + dist\Rustagon-0.1.0-portable.zip
+## Versions & Quick add
+
+Built-in packages (Packages tab, or `rgn list`): PHP 8.1-8.5, Nginx stable/mainline, Apache, FrankenPHP,
+MariaDB 10.11/11.4/11.8, MySQL 8.0/8.4, **PostgreSQL 14, 15, 16, 17, 18, 19** (EDB zip binaries, latest patch
+release is looked up when you click Install), Redis, Mailpit, Node.js LTS, Go, Git, HeidiSQL, Composer, Adminer.
+Several versions of the same thing can be installed side by side; pick the active one in the dropdown.
+
+**Quick add** (like Laragon's *Quick add*): Packages > Quick add, or
+
+```text
+rgn add postgresql 19.0 https://get.enterprisedb.com/postgresql/postgresql-19.0-3-windows-x64-binaries.zip --save
+rgn add php 7.4.33 https://windows.php.net/downloads/releases/archives/php-7.4.33-nts-Win32-vc15-x64.zip --save
+rgn add mysql 9.5.0 D:\Downloads\mysql-9.5.0-winx64.zip
+rgn add nodejs 20.18.0 D:\portable\node-v20.18.0-win-x64        # a folder works too
 ```
 
-### Qua GitHub Actions (không cần cài gì)
-Đẩy repo lên GitHub, workflow `.github/workflows/build.yml` sẽ build trên `windows-latest` và lưu bộ cài vào mục Artifacts. Khi push tag `v0.1.0`, nó tự tạo GitHub Release.
+It installs into `bin\<kind>\<kind>-<version>`; `--save` remembers the URL in `catalog.toml` so it shows up in
+the Packages list. You can also just copy a folder into `bin\<kind>\` yourself. Any other kind you add
+(e.g. `bin\deno\deno-2.1\`) is put on the Terminal PATH automatically.
 
-## Dùng hằng ngày
+PostgreSQL keeps one data folder per major version (`data\postgresql-17`, `data\postgresql-19`...), because data
+files are not compatible between majors. Use `pg_dump` / `pg_upgrade` to move data.
 
-- **Tạo site:** tạo thư mục `C:\Rustagon\www\erp`, bấm **Reload**, rồi mở `https://erp.test`
-- **Quick App:** vào tab Sites, chọn *Laravel + Filament*, nhập `erp`, bấm **Tạo**. Rustagon sẽ chạy composer, tạo database `erp`, sửa `.env`, chạy migrate và tạo vhost + SSL
-- **Đổi PHP:** chọn phiên bản ở ô PHP, rồi bấm **Reload**
-- **Đổi web server:** vào Cài đặt, chọn Nginx / Apache / FrankenPHP, bấm Lưu, rồi Start
-- **Cấu hình riêng:** thêm vào `etc\nginx\custom\*.conf`, `etc\apache\custom\*.conf` hoặc `etc\frankenphp\custom\*.caddy` (các file sinh tự động sẽ bị ghi đè)
+## Configuration: every service has its own files
 
-### CLI `rgn`
+Rustagon only regenerates files under `etc\<server>\rustagon\` (read-only for you). Everything below is
+**yours**: created once with sensible defaults, never overwritten. The gear (config) button on each Dashboard row opens them
+(`rgn config <group>` lists them).
+
+| Service | Your files |
+|---|---|
+| Nginx | `etc\nginx\http.conf` (inside `http {}`), `etc\nginx\sites\*.conf` (your vhosts) |
+| Apache | `etc\apache\httpd.conf` (global settings, extra modules), `etc\apache\sites\*.conf` |
+| FrankenPHP | `etc\frankenphp\global.caddy` (global options), `etc\frankenphp\sites\*.caddy` |
+| PHP | `bin\php\<version>\php.ini` (only machine paths are refreshed; add `; rustagon:manual` to stop even that) |
+| MariaDB / MySQL | `etc\mariadb\my.ini` / `etc\mysql\my.ini` (port/datadir/basedir come from Rustagon) |
+| PostgreSQL | `data\postgresql-<major>\postgresql.conf`, `pg_hba.conf` |
+| Redis | `etc\redis\redis.conf` (port/dir come from Rustagon) |
+| Go / app sites | `www\<site>\.rustagon.toml` |
+| Everything else | `rustagon.toml` |
+
+`rustagon.toml` extras:
+
+```toml
+[env]                         # extra environment for all services, apps, processes and the Terminal
+APP_ENV = "local"
+
+[extra_args]                  # extra command-line arguments per service
+redis   = ["--maxmemory", "512mb"]
+mailpit = ["--max", "5000"]
+# keys: web, php-cgi, database, postgres, redis, mailpit
+
+[[process]]                   # background processes, shown as "Processes" on the Dashboard
+name = "queue"
+cmd  = "php artisan queue:work"
+cwd  = "www/erp"              # relative to the Rustagon folder, or absolute
+
+[[process]]
+name = "vite"
+cmd  = "npm run dev"
+cwd  = "www/erp"
+autostart = true
+```
+
+After editing `rustagon.toml` by hand click **Reload** (or Settings > Reload rustagon.toml).
+
+## Your own virtual hosts (webhosting style)
+
+Auto vhosts are optional per folder. For a folder you want to manage yourself, e.g. `www\hosting\`:
+
+1. Create `www\hosting\.rustagon.toml` (the gear button in the Sites tab creates a template):
+   ```toml
+   auto    = false                                   # Rustagon does not generate a vhost for this folder
+   domains = ["myshop.local", "www.myshop.local"]    # added to the hosts file and the SSL certificate
+   ```
+2. Write your vhost in `etc\nginx\sites\myshop.conf` (or `etc\apache\sites\`, `etc\frankenphp\sites\`).
+   Use `fastcgi_pass php_upstream;` for PHP with Nginx; the certificate is `etc\ssl\rustagon.crt` / `rustagon.key`.
+3. Click **Reload**.
+
+Shortcut: the scissors (eject) button in the Sites tab (or `rgn eject <site>`) copies the generated vhost of a site into your
+`sites\` folder and switches that folder to `auto = false`, so you start from a working config.
+
+Domains that do not belong to any www folder: Settings > *Extra domains* (hosts file + SSL only).
+Folders whose name starts with `_` or `.` are ignored completely.
+
+## Clean machine
+
+Everything lives in the Rustagon folder. With **Settings > Clean machine** (on by default) Rustagon also points
+tool caches and global installs into it for services, apps, Quick App and the Terminal:
+
+| Tool | Where |
+|---|---|
+| Go | `GOPATH=data\go`, `GOMODCACHE=data\go\pkg\mod`, `GOCACHE=tmp\go-build`, `GOENV=etc\go\env` |
+| Composer | `COMPOSER_HOME=data\composer`, `COMPOSER_CACHE_DIR=tmp\composer-cache` |
+| npm / yarn | `npm_config_cache=tmp\npm-cache`, `npm_config_prefix=data\npm` (global installs), `YARN_CACHE_FOLDER` |
+
+What still touches Windows, and how to avoid it:
+- **hosts file**: needed for `*.test` (only a marked block is edited; it is removed when there are no sites)
+- **Root CA** in your user certificate store: only if you click *Trust Root CA* (remove it with `certmgr.msc`)
+- **User PATH**: only if you tick it in the installer / click *Add to PATH*. Skip it and use the Terminal button
+- **Start with Windows**: only if enabled
+- **Visual C++ Runtime**: system-wide, required by PHP/Apache
+- Installer: an uninstall entry in Apps & Features. For zero registry use the portable zip instead
+
+Install to `D:\Rustagon` by changing the folder in the installer (or unzip the portable build there).
+
+## Build
+
+### On Windows
+```powershell
+winget install Microsoft.VisualStudio.2022.BuildTools --override "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+winget install Rustlang.Rustup
+winget install NSIS.NSIS
+# reopen PowerShell, then:
+Set-ExecutionPolicy -Scope Process Bypass
+.\build.ps1      # -> dist\Rustagon-Setup-0.1.0.exe + dist\Rustagon-0.1.0-portable.zip
+```
+
+### With GitHub Actions
+Push the repo to GitHub. `.github/workflows/build.yml` builds on `windows-latest` and uploads the installer as a build artifact (Actions > run > Summary > Artifacts). Pushing a tag such as `v0.1.0` also creates a GitHub Release.
+
+## Everyday use
+
+- **New site:** create `C:\Rustagon\www\erp`, click **Reload**, open `https://erp.test`
+- **Quick App:** go to the Sites tab, pick *Laravel + Filament*, type `erp`, click **Create**. Rustagon runs composer, creates database `erp`, edits `.env`, runs migrations, and sets up the vhost and SSL
+- **Switch PHP:** pick a version in the PHP dropdown, then click **Reload**
+- **Switch web server:** Settings > Nginx / Apache / FrankenPHP > Save > Start
+- **Custom config:** `etc\nginx\custom\*.conf`, `etc\apache\custom\*.conf`, `etc\frankenphp\custom\*.caddy` (generated files are overwritten)
+
+### `rgn` CLI
 ```text
-rgn install php-8.3 frankenphp redis nodejs-lts heidisql git   # tải gói (xem: rgn list)
-rgn use php php-8.3.29          # chọn phiên bản
-rgn up                          # chạy mọi dịch vụ ở foreground (Ctrl+C để dừng)
-rgn up web database             # chỉ chạy một số nhóm
-rgn new filament erp            # Quick App từ dòng lệnh
-rgn ext on redis                # bật extension
+rgn list                        # catalog + installed versions
+rgn install php-8.3 frankenphp go redis nodejs-lts heidisql git
+rgn use php php-8.3.29          # select a version
+rgn up                          # run all services in the foreground (Ctrl+C stops)
+rgn up web database             # only some groups
+rgn new filament erp            # Quick App from the command line
+rgn new go hello                # Go app -> https://hello.test
+rgn ext on redis                # enable an extension
 rgn status | rgn sync | rgn trust-ca | rgn path-add
 ```
 
 ## FrankenPHP
 
-FrankenPHP chạy native trên Windows từ bản 1.12, và đã kèm sẵn PHP bên trong, nên không cần php-cgi. Rustagon sinh `etc\frankenphp\Caddyfile` với `php_server` cho từng site; `php.ini` nằm trong thư mục FrankenPHP (sửa ở tab PHP).
+FrankenPHP runs natively on Windows since v1.12 and ships its own PHP, so no php-cgi is needed. Rustagon writes `etc\frankenphp\Caddyfile` with `php_server` for each site; its `php.ini` lives in the FrankenPHP folder (open it from the PHP tab).
 
-Muốn bật **worker mode** cho Laravel Octane hay Symfony Runtime, thêm khối site riêng vào `etc\frankenphp\custom\erp.caddy`, ví dụ:
+For **worker mode** (Laravel Octane, Symfony Runtime) add your own site in `etc\frankenphp\custom\octane.caddy`:
 ```caddy
 http://octane.test:80 {
 	root * "C:/Rustagon/www/erp/public"
@@ -86,33 +205,57 @@ http://octane.test:80 {
 }
 ```
 
-## Nên cài/dùng thêm gì
+## Go
 
-1. **Microsoft Visual C++ Redistributable x64.** PHP (vs17) và Apache Lounge (VS18) bắt buộc phải có. Bộ cài đã tự cài; với bản portable thì tải tại https://aka.ms/vc14/vc_redist.x64.exe
-2. **Thêm `C:\Rustagon` vào danh sách loại trừ của Windows Defender.** Composer, npm install và PHP nhanh hơn rất rõ (Laragon cũng khuyên làm vậy):
-   `Add-MpPreference -ExclusionPath "C:\Rustagon"` (chạy PowerShell bằng quyền Admin)
-3. **Git for Windows** (bản đầy đủ có Git Bash), hoặc gói MinGit trong tab Gói
-4. **Node.js LTS** (tab Gói), cho Vite/Tailwind trong Laravel và Filament
-5. **Windows Terminal.** Nút Terminal sẽ ưu tiên dùng nó
-6. **HeidiSQL hoặc DBeaver** để quản lý database (HeidiSQL có trong tab Gói)
-7. **Xdebug** khi cần debug: tải `php_xdebug.dll` đúng phiên bản (NTS, x64, vs17) từ xdebug.org/download, chép vào `bin\php\<bản>\ext\php_xdebug.dll`, rồi thêm `zend_extension=xdebug` và `xdebug.mode=debug` vào php.ini
+Install **Go** from the Packages tab (or `rgn install go`, or the installer option). `go` and `gofmt` are then on the Terminal PATH and in `bin\shims`.
 
-## Cấu trúc thư mục
+**Go apps as sites:** a folder in `www\` that has a `go.mod` (and no `index.php`) is a Go app:
+- Rustagon runs `go run .` in that folder (the **Apps (Go)** row on the Dashboard; Start All includes it)
+- the app gets its port in the `PORT` environment variable (8100, 8101, ... ; first port is in Settings)
+- `https://<name>.test` is reverse-proxied to it by Nginx / Apache / FrankenPHP, with SSL and WebSockets
+- output goes to `logs\app-<name>.log` (the log button in the Sites tab)
+
+Your app must listen on `PORT`:
+```go
+port := os.Getenv("PORT")
+http.ListenAndServe("127.0.0.1:"+port, mux)
+```
+Quick App > **Go (net/http)** (or `rgn new go hello`) creates a ready-to-run example. **Reload** restarts apps so code changes are picked up.
+
+**Custom command / fixed port:** add `www\<site>\.rustagon.toml`:
+```toml
+cmd  = "air"     # hot reload (go install github.com/air-verse/air@latest)
+port = 8200      # fixed port instead of the automatic one
+```
+The same file works for any other app server (e.g. `cmd = "npm run start"` for Node), and `root = "dist"` sets a custom document root for PHP/static sites.
+
+## Recommended extras
+
+1. **Microsoft Visual C++ Runtime x64**: required by PHP and Apache. The installer handles it.
+2. **Exclude `C:\Rustagon` from Windows Defender**. This makes composer, npm and PHP much faster:
+   `Add-MpPreference -ExclusionPath "C:\Rustagon"` (admin PowerShell)
+3. **Git for Windows** (or MinGit from the Packages tab)
+4. **Node.js LTS** (Packages tab) for Vite/Tailwind in Laravel/Filament
+5. **Windows Terminal**: the Terminal button uses it when present
+6. **HeidiSQL or DBeaver** for databases (HeidiSQL is in the Packages tab)
+7. **Xdebug**: download the matching `php_xdebug.dll` (NTS, x64) from xdebug.org, copy it to `bin\php\<version>\ext\`, then add `zend_extension=xdebug` and `xdebug.mode=debug` to php.ini
+
+## Folder layout
 
 ```text
 C:\Rustagon\
-  rustagon.exe  rgn.exe  rustagon.toml (cấu hình)  catalog.toml (danh mục gói)
-  bin\php\php-8.4.x\  bin\nginx\nginx-1.x\  bin\mariadb\…  bin\shims\
-  etc\nginx|apache|frankenphp|mariadb|ssl|apps\   ← sinh tự động
-  www\                                           ← project của bạn
-  data\mariadb|mysql|postgresql|redis|mailpit\   ← dữ liệu
+  rustagon.exe  rgn.exe  rustagon.toml (settings)  catalog.toml (package catalog)
+  bin\php\php-8.4.x\  bin\nginx\nginx-1.x\  bin\go\go-1.x\  bin\mariadb\...  bin\shims\
+  etc\nginx|apache|frankenphp|mariadb|ssl|apps\   <- generated
+  www\                                           <- your projects
+  data\mariadb|mysql|postgresql|redis|mailpit\   <- data
   logs\  tmp\
 ```
 
-## Giới hạn hiện tại
+## Known limitations
 
-- Subdomain dạng `api.erp.test` đã có trong cấu hình web server và SSL, nhưng file `hosts` không hỗ trợ wildcard. Bạn cần tự thêm dòng `127.0.0.1 api.erp.test` (hoặc dùng Acrylic DNS).
-- Chưa có tính năng chia sẻ site ra Internet (ngrok/cloudflared), chưa có Memcached/MongoDB, và chưa chọn được PHP riêng cho từng site.
-- URL trong `catalog.toml` có thể lỗi thời theo thời gian (MySQL và PostgreSQL đang ghim phiên bản cụ thể). Nếu gói nào tải lỗi, hãy sửa URL trong file đó, không cần build lại.
+- Subdomains like `api.erp.test` are already in the web server config and the SSL certificate, but the hosts file cannot do wildcards. Add them to *Extra domains* or a site's `domains` list (or use Acrylic DNS).
+- No site sharing (ngrok/cloudflared), no Memcached/MongoDB, and no per-site PHP version yet. All sites share the PHP version selected for the web server.
+- Built-in download URLs can go stale (MySQL is pinned to specific versions). If one fails, use Quick add with a current URL.
 
-Giấy phép MIT.
+MIT License.

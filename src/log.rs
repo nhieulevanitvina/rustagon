@@ -1,4 +1,4 @@
-//! Log đơn giản: ring buffer trong RAM (hiển thị ở GUI) + ghi ra logs/rustagon.log.
+//! Simple logger: in-memory ring buffer (shown in the GUI) + logs/rustagon.log.
 
 use std::collections::VecDeque;
 use std::io::Write;
@@ -24,7 +24,7 @@ fn sink() -> &'static Mutex<Sink> {
     })
 }
 
-/// Gọi một lần khi khởi động.
+/// Call once at startup.
 pub fn init(file: PathBuf, echo_stdout: bool) {
     let mut s = sink().lock().unwrap();
     s.file = Some(file);

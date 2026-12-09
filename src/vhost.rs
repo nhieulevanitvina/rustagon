@@ -1,6 +1,6 @@
-//! Virtual host tự động (giống "Auto Virtual Hosts" của Laragon):
-//! mỗi thư mục trong www/ → <tên>.test, tự sinh cấu hình Nginx / Apache / FrankenPHP (Caddyfile),
-//! cập nhật file hosts và chứng chỉ SSL.
+//! Auto virtual hosts (like Laragon's "Auto Virtual Hosts"):
+//! each folder in www/ -> <name>.test; generates Nginx / Apache / FrankenPHP (Caddyfile) config,
+//! updates the hosts file and the SSL certificate.
 
 use crate::config::WebServer;
 use crate::core::Core;
@@ -14,9 +14,83 @@ pub struct Site {
     pub domain: String,
     pub dir: PathBuf,
     pub root: PathBuf,
+    /// Set for app sites (Go, or anything with a `.rustagon.toml` `cmd`):
+    /// Rustagon runs the command and reverse-proxies the domain to `port`.
+    pub app: Option<App>,
+    /// false = no generated vhost (you write your own in etc/<server>/sites/)
+    pub auto: bool,
+    /// Extra domains from .rustagon.toml `domains = [...]`: added to hosts + SSL,
+    /// and served as aliases when `auto` is on.
+    pub aliases: Vec<String>,
 }
 
-/// Tên thư mục → phần domain hợp lệ: "My_Blog" → "my-blog"
+impl Site {
+    /// Names for the generated vhost: domain, *.domain, aliases
+    pub fn server_names(&self) -> Vec<String> {
+        let mut v = vec![self.domain.clone(), format!("*.{}", self.domain)];
+        v.extend(self.aliases.iter().cloned());
+        v
+    }
+
+    /// Domains to put in the hosts file / SSL certificate for this site.
+    pub fn hosted_domains(&self) -> Vec<String> {
+        let mut v = vec![];
+        if self.auto {
+            v.push(self.domain.clone());
+        }
+        v.extend(self.aliases.iter().filter(|d| !d.contains('*')).cloned());
+        v
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct App {
+    pub cmd: String,
+    pub port: u16,
+    pub kind: &'static str,
+}
+
+/// Optional per-site settings file: www/<site>/.rustagon.toml
+///
+/// ```toml
+/// cmd     = "air"                      # command to run (gets PORT in its environment)
+/// port    = 8200                       # fixed port (otherwise assigned from app_port_start)
+/// root    = "dist"                     # custom document root for PHP/static sites
+/// auto    = false                      # no generated vhost: write your own in etc/<server>/sites/
+/// domains = ["shop.local", "www.shop.local"]   # extra domains (hosts file + SSL)
+/// ```
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct SiteFile {
+    pub cmd: Option<String>,
+    pub port: Option<u16>,
+    pub root: Option<String>,
+    pub auto: Option<bool>,
+    pub domains: Vec<String>,
+}
+
+pub fn read_site_file(dir: &Path) -> SiteFile {
+    std::fs::read_to_string(dir.join(".rustagon.toml"))
+        .ok()
+        .and_then(|t| match toml::from_str(&t) {
+            Ok(f) => Some(f),
+            Err(e) => {
+                crate::warn!("{}: {e}", dir.join(".rustagon.toml").display());
+                None
+            }
+        })
+        .unwrap_or_default()
+}
+
+/// A Go module without a PHP entry point is treated as a Go app.
+pub fn is_go_app(dir: &Path) -> bool {
+    dir.join("go.mod").is_file()
+        && !dir.join("index.php").is_file()
+        && !dir.join("public").join("index.php").is_file()
+        && !dir.join("artisan").is_file()
+}
+
+/// Folder name -> valid domain label: "My_Blog" -> "my-blog"
 pub fn slug(name: &str) -> String {
     let s: String = name
         .to_lowercase()
@@ -26,7 +100,7 @@ pub fn slug(name: &str) -> String {
     s.trim_matches(|c| c == '-' || c == '.').to_string()
 }
 
-/// Document root: ưu tiên public/ (Laravel), web/ (Craft), public_html/, docroot/ (Drupal)
+/// Document root: prefer public/ (Laravel), web/ (Craft), public_html/, docroot/ (Drupal)
 pub fn doc_root(dir: &Path) -> PathBuf {
     for sub in ["public", "web", "public_html", "docroot"] {
         let p = dir.join(sub);
@@ -37,7 +111,12 @@ pub fn doc_root(dir: &Path) -> PathBuf {
     dir.to_path_buf()
 }
 
-pub fn detect_sites(www: &Path, tld: &str) -> Vec<Site> {
+pub fn site_list(core: &Core) -> Vec<Site> {
+    let c = core.cfg();
+    detect_sites(&core.www(), &c.tld, c.app_port_start)
+}
+
+pub fn detect_sites(www: &Path, tld: &str, app_port_start: u16) -> Vec<Site> {
     let mut out = vec![];
     if let Ok(rd) = std::fs::read_dir(www) {
         for e in rd.flatten() {
@@ -50,20 +129,48 @@ pub fn detect_sites(www: &Path, tld: &str) -> Vec<Site> {
             if s.is_empty() {
                 continue;
             }
-            out.push(Site { domain: format!("{s}.{tld}"), root: doc_root(&p), dir: p, name });
+            let sf = read_site_file(&p);
+            let root = match &sf.root {
+                Some(r) => p.join(r),
+                None => doc_root(&p),
+            };
+            let app = match (&sf.cmd, is_go_app(&p)) {
+                (Some(cmd), _) => Some(App { cmd: cmd.clone(), port: sf.port.unwrap_or(0), kind: "app" }),
+                (None, true) => Some(App { cmd: "go run .".into(), port: sf.port.unwrap_or(0), kind: "go" }),
+                _ => None,
+            };
+            let auto = sf.auto.unwrap_or(true);
+            let aliases = sf.domains.iter().map(|d| d.trim().to_lowercase()).filter(|d| !d.is_empty()).collect();
+            // Manual sites never get a port/process unless they ask for one with `cmd`
+            let app = if auto || sf.cmd.is_some() { app } else { None };
+            out.push(Site { domain: format!("{s}.{tld}"), root, dir: p, name, app, auto, aliases });
         }
     }
     out.sort_by(|a, b| a.domain.cmp(&b.domain));
+    // Assign ports to apps without a fixed one (stable: sorted by domain, skipping fixed ports)
+    let fixed: Vec<u16> = out.iter().filter_map(|s| s.app.as_ref()).map(|a| a.port).filter(|p| *p != 0).collect();
+    let mut next = app_port_start;
+    for s in out.iter_mut() {
+        if let Some(a) = s.app.as_mut() {
+            if a.port == 0 {
+                while fixed.contains(&next) {
+                    next += 1;
+                }
+                a.port = next;
+                next += 1;
+            }
+        }
+    }
     out
 }
 
 pub struct GenCtx {
     pub http_port: u16,
     pub https_port: u16,
-    /// (cert, key) nếu bật SSL
+    /// (cert, key) when SSL is enabled
     pub ssl: Option<(PathBuf, PathBuf)>,
     pub php_ports: Vec<u16>,
-    /// Thư mục cài đặt web server (mime.types, fastcgi_params, modules/)
+    /// Web server install folder (mime.types, fastcgi_params, modules/)
     pub server_dir: PathBuf,
     pub apps_dir: PathBuf,
     pub etc_dir: PathBuf,
@@ -71,12 +178,27 @@ pub struct GenCtx {
     pub tmp_dir: PathBuf,
 }
 
-// ───────────────────────────── Nginx ─────────────────────────────
+// ----------------------------- Nginx -----------------------------
+
+pub const MANAGED: &str = "# Generated by Rustagon - do not edit, it is rewritten on every Reload.";
+
+/// Default content of etc/nginx/http.conf (yours - created once, never overwritten).
+pub const NGINX_USER_HTTP: &str = "# Your nginx http { } settings. Rustagon creates this file once and never overwrites it.
+# Your own virtual hosts go in etc/nginx/sites/*.conf
+sendfile off;
+keepalive_timeout 65;
+client_max_body_size 1024m;
+server_names_hash_bucket_size 128;
+types_hash_max_size 4096;
+access_log off;
+gzip on;
+";
 
 pub fn nginx_main(c: &GenCtx) -> String {
     let upstream: String = c.php_ports.iter().map(|p| format!("        server 127.0.0.1:{p};\n")).collect();
     format!(
-        r#"# Sinh tự động bởi Rustagon — sửa sẽ bị ghi đè. Thêm cấu hình riêng vào etc/nginx/custom/*.conf
+        r#"{MANAGED}
+# Your settings: etc/nginx/http.conf   Your vhosts: etc/nginx/sites/*.conf
 daemon off;
 worker_processes  auto;
 error_log "{logs}/nginx-error.log" warn;
@@ -89,30 +211,58 @@ events {{
 http {{
     include       "{srv}/conf/mime.types";
     default_type  application/octet-stream;
-    sendfile      off;
-    keepalive_timeout 65;
-    client_max_body_size 1024m;
-    server_names_hash_bucket_size 128;
-    types_hash_max_size 4096;
-    access_log    off;
-    gzip          on;
     client_body_temp_path "{tmp}/nginx/client_body";
     proxy_temp_path       "{tmp}/nginx/proxy";
     fastcgi_temp_path     "{tmp}/nginx/fastcgi";
     uwsgi_temp_path       "{tmp}/nginx/uwsgi";
     scgi_temp_path        "{tmp}/nginx/scgi";
 
+    map $http_upgrade $connection_upgrade {{
+        default upgrade;
+        ''      close;
+    }}
+
     upstream php_upstream {{
 {upstream}    }}
 
-    include "{etc}/nginx/sites-enabled/*.conf";
-    include "{etc}/nginx/custom/*.conf";
+    include "{etc}/nginx/http.conf";
+    include "{etc}/nginx/rustagon/sites/*.conf";
+    include "{etc}/nginx/sites/*.conf";
 }}
 "#,
         logs = fwd(&c.logs_dir),
         tmp = fwd(&c.tmp_dir),
         srv = fwd(&c.server_dir),
         etc = fwd(&c.etc_dir),
+    )
+}
+
+/// Reverse-proxy server block for app sites (Go etc.), with WebSocket support.
+pub fn nginx_proxy_site(domain_line: &str, port: u16, c: &GenCtx) -> String {
+    let mut listen = format!("    listen {};\n", c.http_port);
+    let mut ssl = String::new();
+    if let Some((cert, key)) = &c.ssl {
+        listen.push_str(&format!("    listen {} ssl;\n", c.https_port));
+        ssl = format!("    ssl_certificate     \"{}\";\n    ssl_certificate_key \"{}\";\n", fwd(cert), fwd(key));
+    }
+    format!(
+        r#"server {{
+{listen}    server_name {domain_line};
+{ssl}
+    location / {{
+        proxy_pass http://127.0.0.1:{port};
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_read_timeout 3600;
+        proxy_buffering off;
+    }}
+}}
+"#
     )
 }
 
@@ -161,15 +311,33 @@ pub fn nginx_site(domain_line: &str, root: &Path, c: &GenCtx, default_server: bo
     )
 }
 
-// ───────────────────────────── Apache ─────────────────────────────
+// ----------------------------- Apache -----------------------------
 
 const APACHE_MODULES: &[&str] = &[
-    "mpm_event", // chỉ có trên Linux; Windows dùng mpm_winnt dựng sẵn (bị lọc vì không có file)
+    "mpm_event", // Linux only; Windows has mpm_winnt built in (filtered out: no file)
     "access_compat", "actions", "alias", "allowmethods", "auth_basic", "authn_core", "authn_file", "authz_core",
     "authz_host", "authz_user", "autoindex", "deflate", "dir", "env", "expires", "filter", "headers", "include",
     "log_config", "mime", "negotiation", "proxy", "proxy_balancer", "proxy_fcgi", "proxy_http", "proxy_wstunnel",
     "lbmethod_byrequests", "rewrite", "setenvif", "slotmem_shm", "socache_shmcb", "ssl", "status", "version",
 ];
+
+/// Default content of etc/apache/httpd.conf (yours - created once, never overwritten).
+pub const APACHE_USER_CONF: &str = r#"# Your Apache settings, included after the modules are loaded.
+# Rustagon creates this file once and never overwrites it.
+# Your own virtual hosts go in etc/apache/sites/*.conf
+LogLevel warn
+DirectoryIndex index.php index.html index.htm
+AddType application/x-compress .Z
+AddType application/x-gzip .gz .tgz
+EnableSendfile off
+EnableMMAP off
+Timeout 300
+LimitRequestBody 0
+ProxyTimeout 300
+<Files ".ht*">
+    Require all denied
+</Files>
+"#;
 
 pub fn apache_main(c: &GenCtx) -> String {
     let mods: String = APACHE_MODULES
@@ -185,7 +353,8 @@ pub fn apache_main(c: &GenCtx) -> String {
         String::new()
     };
     format!(
-        r#"# Sinh tự động bởi Rustagon — sửa sẽ bị ghi đè. Thêm cấu hình riêng vào etc/apache/custom/*.conf
+        r#"{MANAGED}
+# Your settings: etc/apache/httpd.conf   Your vhosts: etc/apache/sites/*.conf
 Define SRVROOT "{srv}"
 ServerRoot "{srv}"
 Listen {http}
@@ -194,36 +363,25 @@ Listen {http}
 ServerName localhost
 PidFile "{tmp}/httpd.pid"
 ErrorLog "{logs}/apache-error.log"
-LogLevel warn
 TypesConfig conf/mime.types
-AddType application/x-compress .Z
-AddType application/x-gzip .gz .tgz
-DirectoryIndex index.php index.html index.htm
 AcceptFilter http none
 AcceptFilter https none
-EnableSendfile off
-EnableMMAP off
-Timeout 300
-LimitRequestBody 0
 
 <Directory />
     AllowOverride none
     Require all denied
 </Directory>
-<Files ".ht*">
-    Require all denied
-</Files>
 
-# php-cgi workers (Rustagon chạy N tiến trình, Apache cân bằng tải)
+# php-cgi workers (Rustagon runs N processes, Apache load-balances)
 <Proxy "balancer://php">
 {members}</Proxy>
 <FilesMatch "\.php$">
     SetHandler "proxy:balancer://php"
 </FilesMatch>
-ProxyTimeout 300
 
-IncludeOptional "{etc}/apache/sites-enabled/*.conf"
-IncludeOptional "{etc}/apache/custom/*.conf"
+Include "{etc}/apache/httpd.conf"
+IncludeOptional "{etc}/apache/rustagon/sites/*.conf"
+IncludeOptional "{etc}/apache/sites/*.conf"
 "#,
         srv = fwd(&c.server_dir),
         http = c.http_port,
@@ -238,6 +396,18 @@ pub fn apache_site(server_name: &str, aliases: &str, root: &Path, c: &GenCtx) ->
         "    DocumentRoot \"{r}\"\n    <Directory \"{r}\">\n        Options Indexes FollowSymLinks\n        AllowOverride All\n        Require all granted\n    </Directory>\n",
         r = fwd(root)
     );
+    apache_vhosts(server_name, aliases, &dir_block, c)
+}
+
+/// Reverse-proxy virtual hosts for app sites (WebSocket upgrade needs Apache 2.4.47+).
+pub fn apache_proxy_site(server_name: &str, aliases: &str, port: u16, c: &GenCtx) -> String {
+    let body = format!(
+        "    ProxyPreserveHost On\n    ProxyPass / \"http://127.0.0.1:{port}/\" upgrade=websocket\n    ProxyPassReverse / \"http://127.0.0.1:{port}/\"\n"
+    );
+    apache_vhosts(server_name, aliases, &body, c)
+}
+
+fn apache_vhosts(server_name: &str, aliases: &str, dir_block: &str, c: &GenCtx) -> String {
     let alias_line = if aliases.is_empty() { String::new() } else { format!("    ServerAlias {aliases}\n") };
     let mut s = format!(
         "<VirtualHost *:{}>\n    ServerName {server_name}\n{alias_line}{dir_block}</VirtualHost>\n",
@@ -254,56 +424,134 @@ pub fn apache_site(server_name: &str, aliases: &str, root: &Path, c: &GenCtx) ->
     s
 }
 
-// ───────────────────────────── FrankenPHP (Caddyfile) ─────────────────────────────
+// ----------------------------- FrankenPHP (Caddyfile) -----------------------------
+
+/// Default etc/frankenphp/global.caddy (yours): imported inside the global options block.
+pub const CADDY_USER_GLOBAL: &str = "# Your Caddy/FrankenPHP global options (imported inside the global { } block).
+# Rustagon creates this file once and never overwrites it. Example:
+# frankenphp {
+#     num_threads 16
+# }
+frankenphp
+";
 
 pub fn caddyfile(sites: &[Site], c: &GenCtx) -> String {
     let mut s = format!(
-        r#"# Sinh tự động bởi Rustagon — sửa sẽ bị ghi đè. Thêm cấu hình riêng vào etc/frankenphp/custom/*.caddy
+        r#"{MANAGED}
+# Your global options: etc/frankenphp/global.caddy   Your sites: etc/frankenphp/sites/*.caddy
 {{
 	admin 127.0.0.1:2019
 	http_port {http}
 	https_port {https}
 	auto_https off
-	frankenphp
 	storage file_system "{data}"
+	import "{etc}/frankenphp/global.caddy"
 }}
 
 "#,
         http = c.http_port,
         https = c.https_port,
         data = fwd(&c.tmp_dir.join("caddy")),
+        etc = fwd(&c.etc_dir),
     );
-    // Caddy không cho trộn http:// và https:// (có tls) trong cùng 1 khối → tách 2 khối
-    let block = |addrs: &[String], root: &Path, tls: bool| -> String {
-        let tls_line = match (&c.ssl, tls) {
-            (Some((cert, key)), true) => format!("\ttls \"{}\" \"{}\"\n", fwd(cert), fwd(key)),
-            _ => String::new(),
-        };
-        format!(
-            "{} {{\n{tls_line}\troot * \"{}\"\n\tencode zstd gzip\n\tphp_server\n}}\n\n",
-            addrs.join(", "),
-            fwd(root)
-        )
-    };
-    let site = |s: &mut String, hosts: &[String], root: &Path| {
-        let http: Vec<String> = hosts.iter().map(|h| format!("http://{h}:{}", c.http_port)).collect();
-        s.push_str(&block(&http, root, false));
-        if c.ssl.is_some() {
-            let https: Vec<String> = hosts.iter().map(|h| format!("https://{h}:{}", c.https_port)).collect();
-            s.push_str(&block(&https, root, true));
-        }
-    };
-    site(&mut s, &["localhost".into(), "127.0.0.1".into()], &c.apps_dir);
+    s.push_str(&caddy_blocks(&["localhost".into(), "127.0.0.1".into()], &caddy_php_body(&c.apps_dir), c));
     for st in sites {
-        site(&mut s, &[st.domain.clone(), format!("*.{}", st.domain)], &st.root);
+        s.push_str(&caddy_site(st, c));
     }
-    s.push_str(&format!("import \"{}/frankenphp/custom/*.caddy\"\n", fwd(&c.etc_dir)));
+    s.push_str(&format!("import \"{}/frankenphp/sites/*.caddy\"\n", fwd(&c.etc_dir)));
     s
 }
 
-// ───────────────────────────── hosts ─────────────────────────────
+fn caddy_php_body(root: &Path) -> String {
+    format!("\troot * \"{}\"\n\tencode zstd gzip\n\tphp_server\n", fwd(root))
+}
 
-const BEGIN: &str = "# >>> rustagon (tự động — đừng sửa đoạn này)";
+/// http:// block + https:// block (Caddy cannot mix http and tls in one block).
+fn caddy_blocks(hosts: &[String], body: &str, c: &GenCtx) -> String {
+    let http: Vec<String> = hosts.iter().map(|h| format!("http://{h}:{}", c.http_port)).collect();
+    let mut s = format!("{} {{\n{body}}}\n\n", http.join(", "));
+    if let Some((cert, key)) = &c.ssl {
+        let https: Vec<String> = hosts.iter().map(|h| format!("https://{h}:{}", c.https_port)).collect();
+        s.push_str(&format!(
+            "{} {{\n\ttls \"{}\" \"{}\"\n{body}}}\n\n",
+            https.join(", "),
+            fwd(cert),
+            fwd(key)
+        ));
+    }
+    s
+}
+
+pub fn caddy_site(st: &Site, c: &GenCtx) -> String {
+    let body = match &st.app {
+        Some(a) => format!("\treverse_proxy 127.0.0.1:{}\n", a.port),
+        None => caddy_php_body(&st.root),
+    };
+    caddy_blocks(&st.server_names(), &body, c)
+}
+
+// ----------------------------- Eject (manual vhost) -----------------------------
+
+/// Turn an auto site into a manual one: write its current vhost into etc/<server>/sites/
+/// (yours, never touched again) and set `auto = false` in the site's .rustagon.toml.
+/// Returns the vhost file to edit.
+pub fn eject_site(core: &Core, name: &str) -> Result<PathBuf> {
+    let cfg = core.cfg();
+    let site = site_list(core)
+        .into_iter()
+        .find(|s| s.name == name || s.domain == name)
+        .ok_or_else(|| anyhow::anyhow!("No site named {name}"))?;
+    if !site.auto {
+        anyhow::bail!("{} is already a manual site", site.domain);
+    }
+    let c = gen_ctx(core)?;
+    let header = format!(
+        "# Your vhost for {} (ejected from Rustagon). Rustagon never modifies this file.\n# Domains for the hosts file + SSL are listed in {}\n",
+        site.domain,
+        site.dir.join(".rustagon.toml").display()
+    );
+    let names = site.server_names();
+    let (file, body) = match cfg.web_server {
+        WebServer::Nginx => (
+            format!("{}.conf", site.domain),
+            match &site.app {
+                Some(a) => nginx_proxy_site(&names.join(" "), a.port, &c),
+                None => nginx_site(&names.join(" "), &site.root, &c, false),
+            },
+        ),
+        WebServer::Apache => (
+            format!("{}.conf", site.domain),
+            match &site.app {
+                Some(a) => apache_proxy_site(&site.domain, &names[1..].join(" "), a.port, &c),
+                None => apache_site(&site.domain, &names[1..].join(" "), &site.root, &c),
+            },
+        ),
+        WebServer::FrankenPHP => (format!("{}.caddy", site.domain), caddy_site(&site, &c)),
+    };
+    let path = core.paths.etc_of(cfg.web_server.kind()).join("sites").join(file);
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    std::fs::write(&path, format!("{header}{body}"))?;
+
+    // .rustagon.toml: keep existing keys, add auto=false + domains (+ cmd/port for apps)
+    let sf = site.dir.join(".rustagon.toml");
+    let mut t: toml::Table = std::fs::read_to_string(&sf).ok().and_then(|x| x.parse().ok()).unwrap_or_default();
+    t.insert("auto".into(), toml::Value::Boolean(false));
+    let mut domains = vec![site.domain.clone()];
+    domains.extend(site.aliases.iter().cloned());
+    domains.dedup();
+    t.insert("domains".into(), toml::Value::Array(domains.into_iter().map(toml::Value::String).collect()));
+    if let Some(a) = &site.app {
+        t.insert("cmd".into(), toml::Value::String(a.cmd.clone()));
+        t.insert("port".into(), toml::Value::Integer(a.port as i64));
+    }
+    std::fs::write(&sf, toml::to_string_pretty(&t)?)?;
+    crate::info!("Ejected {} -> {}", site.domain, path.display());
+    Ok(path)
+}
+
+// ----------------------------- hosts -----------------------------
+
+const BEGIN: &str = "# >>> rustagon (auto-generated - do not edit this block)";
 const END: &str = "# <<< rustagon";
 
 pub fn hosts_with_block(current: &str, domains: &[String]) -> String {
@@ -350,24 +598,24 @@ pub fn apply_hosts(domains: &[String]) -> Result<()> {
     }
     match std::fs::write(&path, &desired) {
         Ok(_) => {
-            crate::info!("Đã cập nhật file hosts ({} domain)", domains.len());
+            crate::info!("Updated hosts file ({} domain(s))", domains.len());
             Ok(())
         }
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            // Cần quyền admin → gọi rgn.exe hosts-apply qua UAC
+            // Needs admin rights -> run rgn.exe hosts-apply through UAC
             let tmp = std::env::temp_dir().join("rustagon-hosts.txt");
             std::fs::write(&tmp, &desired)?;
             let rgn = std::env::current_exe()?.with_file_name(crate::paths::exe("rgn"));
-            crate::info!("Cần quyền Administrator để sửa file hosts…");
+            crate::info!("Administrator rights are needed to edit the hosts file...");
             crate::platform::run_elevated(&rgn, &["hosts-apply".into(), tmp.display().to_string()])?;
-            crate::info!("Đã cập nhật file hosts ({} domain)", domains.len());
+            crate::info!("Updated hosts file ({} domain(s))", domains.len());
             Ok(())
         }
         Err(e) => Err(e.into()),
     }
 }
 
-// ───────────────────────────── Trang chủ localhost ─────────────────────────────
+// ----------------------------- localhost home page -----------------------------
 
 pub fn home_page(sites: &[Site], c: &GenCtx, mailpit_ui: Option<u16>, has_adminer: bool) -> String {
     let scheme_port = |https: bool| -> String {
@@ -383,29 +631,36 @@ pub fn home_page(sites: &[Site], c: &GenCtx, mailpit_ui: Option<u16>, has_admine
     let scheme = if https { "https" } else { "http" };
     let mut rows = String::new();
     for s in sites {
+        let d = match s.hosted_domains().into_iter().next() {
+            Some(d) => d,
+            None => continue,
+        };
         rows.push_str(&format!(
             "<li><a href=\"{scheme}://{d}{p}\">{d}</a><small>{root}</small></li>\n",
-            d = s.domain,
+            d = d,
             p = scheme_port(https),
-            root = html_escape(&s.root.display().to_string()),
+            root = match &s.app {
+                Some(a) => format!("{} app on 127.0.0.1:{} ({})", a.kind, a.port, html_escape(&a.cmd)),
+                None => html_escape(&s.root.display().to_string()),
+            },
         ));
     }
     if rows.is_empty() {
-        rows = "<li><em>Chưa có project nào — tạo thư mục trong www/ hoặc dùng Quick App.</em></li>".into();
+        rows = "<li><em>No projects yet - create a folder in www/ or use Quick App.</em></li>".into();
     }
     let mut tools = String::from("<a href=\"/phpinfo.php\">phpinfo()</a>");
     if has_adminer {
-        tools.push_str(" · <a href=\"/adminer/\">Adminer</a>");
+        tools.push_str(" | <a href=\"/adminer/\">Adminer</a>");
     }
     if let Some(p) = mailpit_ui {
-        tools.push_str(&format!(" · <a href=\"http://localhost:{p}\">Mailpit</a>"));
+        tools.push_str(&format!(" | <a href=\"http://localhost:{p}\">Mailpit</a>"));
     }
     format!(
-        r#"<!doctype html><html lang="vi"><head><meta charset="utf-8"><title>Rustagon</title>
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Rustagon</title>
 <style>body{{font-family:system-ui,Segoe UI,sans-serif;max-width:760px;margin:48px auto;padding:0 16px;color:#222}}
 h1{{color:#c2410c}}li{{margin:8px 0;list-style:none}}a{{color:#0369a1;text-decoration:none;font-weight:600}}
 small{{display:block;color:#888;font-size:12px}}ul{{padding:0}}.tools{{margin:20px 0;padding:12px;background:#f5f5f4;border-radius:8px}}</style></head>
-<body><h1>🦀 Rustagon</h1><p>PHP <?= PHP_VERSION ?> · <?= $_SERVER['SERVER_SOFTWARE'] ?? '' ?></p>
+<body><h1>Rustagon</h1><p>PHP <?= PHP_VERSION ?> | <?= $_SERVER['SERVER_SOFTWARE'] ?? '' ?></p>
 <div class="tools">{tools}</div><h2>Projects</h2><ul>
 {rows}</ul></body></html>
 "#
@@ -416,7 +671,7 @@ fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
-// ───────────────────────────── Đồng bộ tất cả ─────────────────────────────
+// ----------------------------- Sync everything -----------------------------
 
 pub fn gen_ctx(core: &Core) -> Result<GenCtx> {
     let cfg = core.cfg();
@@ -441,18 +696,21 @@ pub fn gen_ctx(core: &Core) -> Result<GenCtx> {
     })
 }
 
-/// Sinh lại toàn bộ cấu hình. Gọi khi Start, khi bấm "Reload", hoặc khi đổi cài đặt.
+/// Regenerate all config. Called on Start, on "Reload" and after settings change.
 pub fn sync(core: &Core, touch_hosts: bool) -> Result<Vec<Site>> {
     let cfg = core.cfg();
     let p = &core.paths;
-    let sites = if cfg.auto_vhosts { detect_sites(&core.www(), &cfg.tld) } else { vec![] };
-    let domains: Vec<String> = sites.iter().map(|s| s.domain.clone()).collect();
+    let sites = if cfg.auto_vhosts { site_list(core) } else { vec![] };
+    let mut domains: Vec<String> = sites.iter().flat_map(|s| s.hosted_domains()).collect();
+    domains.extend(cfg.extra_domains.iter().map(|d| d.trim().to_lowercase()).filter(|d| !d.is_empty() && !d.contains('*')));
+    domains.sort();
+    domains.dedup();
     if cfg.ssl {
         crate::ssl::ensure_site_cert(&p.ssl(), &domains)?;
     }
     let c = gen_ctx(core)?;
 
-    // Trang chủ + công cụ
+    // Home page + tools
     std::fs::create_dir_all(p.apps())?;
     let adminer = core.current_dir("adminer").map(|d| d.join("index.php")).filter(|f| f.exists());
     if let Some(a) = &adminer {
@@ -466,48 +724,54 @@ pub fn sync(core: &Core, touch_hosts: bool) -> Result<Vec<Site>> {
         std::fs::create_dir_all(p.tmp().join(d))?;
     }
 
+    let auto: Vec<&Site> = sites.iter().filter(|s| s.auto).collect();
+    let srv_dir = p.etc_of(cfg.web_server.kind());
+    migrate_legacy(&srv_dir)?;
+    let managed = srv_dir.join("rustagon");
+    let managed_sites = managed.join("sites");
+    reset_dir(&managed_sites)?;
+    std::fs::create_dir_all(srv_dir.join("sites"))?;
     match cfg.web_server {
         WebServer::Nginx => {
-            let dir = p.etc_of("nginx");
-            let en = dir.join("sites-enabled");
-            reset_dir(&en)?;
-            std::fs::create_dir_all(dir.join("custom"))?;
-            std::fs::write(dir.join("nginx.conf"), nginx_main(&c))?;
-            std::fs::write(en.join("00-localhost.conf"), nginx_site("localhost 127.0.0.1", &p.apps(), &c, true))?;
-            for s in &sites {
+            user_file(&srv_dir.join("http.conf"), NGINX_USER_HTTP)?;
+            std::fs::write(managed.join("nginx.conf"), nginx_main(&c))?;
+            std::fs::write(managed_sites.join("00-localhost.conf"), nginx_site("localhost 127.0.0.1", &p.apps(), &c, true))?;
+            for s in &auto {
+                let names = s.server_names().join(" ");
                 std::fs::write(
-                    en.join(format!("{}.conf", s.domain)),
-                    nginx_site(&format!("{d} *.{d}", d = s.domain), &s.root, &c, false),
+                    managed_sites.join(format!("{}.conf", s.domain)),
+                    match &s.app {
+                        Some(a) => nginx_proxy_site(&names, a.port, &c),
+                        None => nginx_site(&names, &s.root, &c, false),
+                    },
                 )?;
             }
         }
         WebServer::Apache => {
-            let dir = p.etc_of("apache");
-            let en = dir.join("sites-enabled");
-            reset_dir(&en)?;
-            std::fs::create_dir_all(dir.join("custom"))?;
-            std::fs::write(dir.join("httpd.conf"), apache_main(&c))?;
-            std::fs::write(en.join("00-localhost.conf"), apache_site("localhost", "127.0.0.1", &p.apps(), &c))?;
-            for s in &sites {
+            user_file(&srv_dir.join("httpd.conf"), APACHE_USER_CONF)?;
+            std::fs::write(managed.join("httpd.conf"), apache_main(&c))?;
+            std::fs::write(managed_sites.join("00-localhost.conf"), apache_site("localhost", "127.0.0.1", &p.apps(), &c))?;
+            for s in &auto {
+                let aliases = s.server_names()[1..].join(" ");
                 std::fs::write(
-                    en.join(format!("{}.conf", s.domain)),
-                    apache_site(&s.domain, &format!("*.{}", s.domain), &s.root, &c),
+                    managed_sites.join(format!("{}.conf", s.domain)),
+                    match &s.app {
+                        Some(a) => apache_proxy_site(&s.domain, &aliases, a.port, &c),
+                        None => apache_site(&s.domain, &aliases, &s.root, &c),
+                    },
                 )?;
             }
         }
         WebServer::FrankenPHP => {
-            let dir = p.etc_of("frankenphp");
-            std::fs::create_dir_all(dir.join("custom"))?;
-            // Caddy báo lỗi nếu import glob không khớp file nào → tạo file giữ chỗ
-            let keep = dir.join("custom/00-empty.caddy");
-            if !keep.exists() {
-                std::fs::write(keep, "# Thêm site/cấu hình Caddy riêng tại đây\n")?;
-            }
-            std::fs::write(dir.join("Caddyfile"), caddyfile(&sites, &c))?;
+            user_file(&srv_dir.join("global.caddy"), CADDY_USER_GLOBAL)?;
+            // Caddy errors if an import glob matches nothing -> keep a placeholder
+            user_file(&srv_dir.join("sites/00-readme.caddy"), "# Put your own Caddy sites here (*.caddy). Rustagon never touches this folder.\n")?;
+            let owned: Vec<Site> = auto.iter().map(|s| (*s).clone()).collect();
+            std::fs::write(managed.join("Caddyfile"), caddyfile(&owned, &c))?;
         }
     }
 
-    // php.ini luôn trỏ đúng đường dẫn hiện tại
+    // keep php.ini paths pointing at the current location
     let ini_ctx = core.ini_context();
     for kind in ["php", "frankenphp"] {
         if let Some(d) = core.current_dir(kind) {
@@ -521,6 +785,35 @@ pub fn sync(core: &Core, touch_hosts: bool) -> Result<Vec<Site>> {
         apply_hosts(&domains)?;
     }
     Ok(sites)
+}
+
+/// Create a user-owned file once. Files written by older Rustagon versions (which started
+/// with "# Generated by Rustagon") are replaced by the new user default.
+pub fn user_file(path: &Path, default: &str) -> Result<()> {
+    let legacy = std::fs::read_to_string(path).map(|t| t.starts_with("# Generated by Rustagon")).unwrap_or(false);
+    if !path.exists() || legacy {
+        if let Some(d) = path.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        std::fs::write(path, default)?;
+    }
+    Ok(())
+}
+
+/// v0.1/0.2 layout: sites-enabled/ (managed) and custom/ (yours) -> rustagon/sites/ and sites/
+fn migrate_legacy(srv_dir: &Path) -> Result<()> {
+    let _ = std::fs::remove_dir_all(srv_dir.join("sites-enabled"));
+    for f in ["nginx.conf", "Caddyfile"] {
+        let p = srv_dir.join(f);
+        if std::fs::read_to_string(&p).map(|t| t.starts_with("# Generated by Rustagon")).unwrap_or(false) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+    let custom = srv_dir.join("custom");
+    if custom.is_dir() && !srv_dir.join("sites").exists() {
+        std::fs::rename(&custom, srv_dir.join("sites"))?;
+    }
+    Ok(())
 }
 
 fn reset_dir(d: &Path) -> Result<()> {
@@ -563,7 +856,18 @@ mod tests {
         std::fs::create_dir_all(dir.join("Blog/public")).unwrap();
         std::fs::create_dir_all(dir.join("plain")).unwrap();
         std::fs::create_dir_all(dir.join(".git")).unwrap();
-        let s = detect_sites(&dir, "test");
+        std::fs::create_dir_all(dir.join("goapi")).unwrap();
+        std::fs::write(dir.join("goapi/go.mod"), "module goapi\n").unwrap();
+        std::fs::create_dir_all(dir.join("worker")).unwrap();
+        std::fs::write(dir.join("worker/.rustagon.toml"), "cmd = \"air\"\nport = 8100\n").unwrap();
+        let s = detect_sites(&dir, "test", 8100);
+        assert_eq!(s.len(), 4);
+        let go = s.iter().find(|x| x.domain == "goapi.test").unwrap();
+        let w = s.iter().find(|x| x.domain == "worker.test").unwrap();
+        assert_eq!(w.app.as_ref().unwrap().port, 8100); // fixed port
+        assert_eq!(go.app.as_ref().unwrap().port, 8101); // auto port skips the fixed one
+        assert_eq!(go.app.as_ref().unwrap().cmd, "go run .");
+        let s: Vec<Site> = s.into_iter().filter(|x| x.app.is_none()).collect();
         assert_eq!(s.len(), 2);
         assert_eq!(s[0].domain, "blog.test");
         assert!(s[0].root.ends_with("public"));
@@ -602,10 +906,22 @@ mod tests {
             domain: "erp.test".into(),
             dir: "C:/r/www/erp".into(),
             root: "C:/r/www/erp/public".into(),
+            app: None,
+            auto: true,
+            aliases: vec![],
+        }, Site {
+            name: "api".into(),
+            domain: "api.test".into(),
+            dir: "C:/r/www/api".into(),
+            root: "C:/r/www/api".into(),
+            app: Some(App { cmd: "go run .".into(), port: 8100, kind: "go" }),
+            auto: true,
+            aliases: vec![],
         }];
         let f = caddyfile(&sites, &c);
         assert!(f.contains("https://erp.test:443"));
         assert!(f.contains("php_server"));
+        assert!(f.contains("reverse_proxy 127.0.0.1:8100"));
         assert!(f.contains("tls \"C:/r/etc/ssl/a.crt\""));
         assert_eq!(f.matches('{').count(), f.matches('}').count());
     }

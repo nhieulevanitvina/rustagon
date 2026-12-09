@@ -20,8 +20,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # --release so the test build is reused by the release build (one compile instead of two)
       - name: Test
-        run: cargo test --lib
+        run: cargo test --lib --release
 
       - name: Build release
         run: cargo build --release
@@ -36,10 +37,13 @@ jobs:
       - name: Installer (NSIS)
         shell: pwsh
         run: |
-          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) { choco install nsis -y --no-progress }
-          $env:Path += ";C:\Program Files (x86)\NSIS"
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            if (-not (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) { choco install nsis -y --no-progress }
+            $env:Path += ";C:\Program Files (x86)\NSIS"
+          }
           New-Item -ItemType Directory -Force dist | Out-Null
-          makensis /DVERSION=${{ steps.ver.outputs.version }} installer\rustagon.nsi
+          makensis /INPUTCHARSET UTF8 /DVERSION=${{ steps.ver.outputs.version }} installer\rustagon.nsi
+          if ($LASTEXITCODE -ne 0) { exit 1 }
 
       - name: Portable zip
         shell: pwsh
@@ -56,7 +60,7 @@ jobs:
             dist/*.exe
             dist/*.zip
 
-      - name: GitHub Release (khi push tag v*)
+      - name: GitHub Release (on v* tags)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:

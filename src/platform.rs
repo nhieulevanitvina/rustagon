@@ -1,10 +1,10 @@
-//! Các thao tác phụ thuộc hệ điều hành (chủ yếu Windows).
+//! OS-specific helpers (mostly Windows).
 
 use anyhow::{Result, bail};
 use std::path::Path;
 use std::process::Command;
 
-/// Không bật cửa sổ console đen khi chạy tiến trình con (Windows).
+/// Do not pop up a console window for child processes (Windows).
 pub fn hide_window(cmd: &mut Command) -> &mut Command {
     #[cfg(windows)]
     {
@@ -15,12 +15,12 @@ pub fn hide_window(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
-/// Mở URL / thư mục / file bằng chương trình mặc định.
+/// Open a URL / folder / file with the default program.
 pub fn open(target: &str) {
     #[cfg(windows)]
     let r = {
         use std::os::windows::process::CommandExt;
-        // raw_arg để tránh cmd.exe hiểu sai dấu & trong URL
+        // raw_arg so cmd.exe does not misinterpret & in URLs
         Command::new("cmd")
             .raw_arg(format!("/C start \"\" \"{target}\""))
             .creation_flags(0x0800_0000)
@@ -29,12 +29,12 @@ pub fn open(target: &str) {
     #[cfg(not(windows))]
     let r = Command::new("xdg-open").arg(target).spawn();
     if let Err(e) = r {
-        crate::error!("Không mở được {target}: {e}");
+        crate::error!("Cannot open {target}: {e}");
     }
 }
 
-/// Mở terminal với PATH đã có php/composer/node/mysql... (giống nút Terminal của Laragon).
-pub fn open_terminal(cwd: &Path, path_prepend: &[std::path::PathBuf]) -> Result<()> {
+/// Open a terminal whose PATH has php/composer/node/mysql... (like Laragon's Terminal button).
+pub fn open_terminal(cwd: &Path, path_prepend: &[std::path::PathBuf], env: &[(String, String)]) -> Result<()> {
     let mut paths: Vec<std::path::PathBuf> = path_prepend.to_vec();
     if let Some(old) = std::env::var_os("PATH") {
         paths.extend(std::env::split_paths(&old));
@@ -42,28 +42,34 @@ pub fn open_terminal(cwd: &Path, path_prepend: &[std::path::PathBuf]) -> Result<
     let new_path = std::env::join_paths(paths)?;
     #[cfg(windows)]
     {
-        // Ưu tiên Windows Terminal nếu có
+        // Prefer Windows Terminal when available
         let cwd_s = cwd.display().to_string();
         let wt = Command::new("wt.exe")
             .args(["-d", cwd_s.as_str(), "cmd.exe", "/K", "title Rustagon Terminal"])
+            .envs(env.iter().map(|(k, v)| (k, v)))
             .env("PATH", &new_path)
             .spawn();
         if wt.is_err() {
             Command::new("cmd.exe")
                 .args(["/C", "start", "Rustagon Terminal", "cmd.exe", "/K"])
                 .current_dir(cwd)
+                .envs(env.iter().map(|(k, v)| (k, v)))
                 .env("PATH", &new_path)
                 .spawn()?;
         }
     }
     #[cfg(not(windows))]
     {
-        Command::new("x-terminal-emulator").current_dir(cwd).env("PATH", &new_path).spawn()?;
+        Command::new("x-terminal-emulator")
+            .current_dir(cwd)
+            .envs(env.iter().map(|(k, v)| (k, v)))
+            .env("PATH", &new_path)
+            .spawn()?;
     }
     Ok(())
 }
 
-/// Chạy chính `rgn.exe <args>` với quyền Administrator (hiện hộp thoại UAC) và chờ xong.
+/// Run `rgn.exe <args>` as Administrator (UAC prompt) and wait for it.
 pub fn run_elevated(exe: &Path, args: &[String]) -> Result<()> {
     #[cfg(windows)]
     {
@@ -75,7 +81,7 @@ pub fn run_elevated(exe: &Path, args: &[String]) -> Result<()> {
         );
         let st = hide_window(Command::new("powershell.exe").args(["-NoProfile", "-Command", &ps])).status()?;
         if !st.success() {
-            bail!("Thao tác cần quyền Administrator đã bị huỷ");
+            bail!("The Administrator (UAC) request was cancelled");
         }
         Ok(())
     }
@@ -83,7 +89,7 @@ pub fn run_elevated(exe: &Path, args: &[String]) -> Result<()> {
     {
         let st = Command::new("sudo").arg(exe).args(args).status()?;
         if !st.success() {
-            bail!("sudo thất bại");
+            bail!("sudo failed");
         }
         Ok(())
     }
@@ -98,7 +104,7 @@ pub fn hosts_file() -> std::path::PathBuf {
     }
 }
 
-/// Thêm thư mục vào PATH của user (vĩnh viễn). PowerShell tự phát WM_SETTINGCHANGE.
+/// Permanently add a folder to the user PATH. PowerShell broadcasts WM_SETTINGCHANGE.
 pub fn add_to_user_path(dir: &Path) -> Result<()> {
     #[cfg(windows)]
     {
@@ -110,17 +116,17 @@ pub fn add_to_user_path(dir: &Path) -> Result<()> {
         );
         let st = hide_window(Command::new("powershell.exe").args(["-NoProfile", "-Command", &ps])).status()?;
         if !st.success() {
-            bail!("Không cập nhật được PATH");
+            bail!("Could not update PATH");
         }
         Ok(())
     }
     #[cfg(not(windows))]
     {
-        bail!("Hãy tự thêm {} vào PATH (~/.profile)", dir.display())
+        bail!("Please add {} to your PATH (~/.profile)", dir.display())
     }
 }
 
-/// Bật/tắt khởi động cùng Windows.
+/// Enable/disable starting with Windows.
 pub fn set_autostart(enable: bool, exe: &Path) -> Result<()> {
     #[cfg(windows)]
     {
@@ -138,7 +144,7 @@ pub fn set_autostart(enable: bool, exe: &Path) -> Result<()> {
     #[cfg(not(windows))]
     {
         let _ = (enable, exe);
-        bail!("Chỉ hỗ trợ trên Windows")
+        bail!("Only supported on Windows")
     }
 }
 
@@ -161,7 +167,7 @@ pub fn autostart_enabled() -> bool {
     }
 }
 
-/// Cài Root CA vào kho "Trusted Root" của user hiện tại (Windows hiện hộp thoại xác nhận).
+/// Install the Root CA into the current user's "Trusted Root" store (Windows asks to confirm).
 pub fn trust_ca(cert: &Path) -> Result<()> {
     #[cfg(windows)]
     {
@@ -169,26 +175,26 @@ pub fn trust_ca(cert: &Path) -> Result<()> {
         let st = hide_window(Command::new("certutil.exe").args(["-user", "-addstore", "Root", cert_s.as_str()]))
             .status()?;
         if !st.success() {
-            bail!("certutil thất bại (bạn đã bấm No?)");
+            bail!("certutil failed (did you click No?)");
         }
         Ok(())
     }
     #[cfg(not(windows))]
     {
-        bail!("Hãy tự import {} vào trình duyệt/hệ thống", cert.display())
+        bail!("Please import {} into your browser/system manually", cert.display())
     }
 }
 
-/// Kiểm tra port còn trống trên 127.0.0.1
+/// Check whether a port is free
 pub fn port_free(port: u16) -> bool {
     std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
         && std::net::TcpListener::bind(("0.0.0.0", port)).is_ok()
 }
 
-// ───────────────────────── Job Object (Windows) ─────────────────────────
-// Mỗi dịch vụ chạy trong 1 Job Object: dừng dịch vụ = kill cả cây tiến trình
-// (nginx/apache có worker con). KILL_ON_JOB_CLOSE ⇒ Rustagon thoát/crash thì
-// không để lại tiến trình mồ côi chiếm port.
+// ------------------------- Job Object (Windows) -------------------------
+// Each service runs in its own Job Object: stopping a service kills the whole
+// process tree (nginx/apache spawn workers). KILL_ON_JOB_CLOSE => if Rustagon
+// exits or crashes, no orphan process keeps a port busy.
 
 #[cfg(windows)]
 pub struct Job(windows_sys::Win32::Foundation::HANDLE);
@@ -203,7 +209,7 @@ impl Job {
         unsafe {
             let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
             if h.is_null() {
-                bail!("CreateJobObjectW thất bại");
+                bail!("CreateJobObjectW failed");
             }
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
             info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;

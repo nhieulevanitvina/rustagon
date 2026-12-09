@@ -1,4 +1,4 @@
-//! Quick App (giống Laragon "Quick app"): tạo project + database + virtual host trong 1 bước.
+//! Quick App (like Laragon's "Quick app"): project + database + virtual host in one step.
 
 use crate::core::{Core, TaskHandle};
 use anyhow::{Context, Result, bail};
@@ -13,18 +13,26 @@ pub enum Template {
     LaravelFilament,
     Symfony,
     WordPress,
+    Go,
 }
 
 impl Template {
-    pub const ALL: [Template; 5] =
-        [Template::Laravel, Template::LaravelFilament, Template::WordPress, Template::Symfony, Template::Blank];
+    pub const ALL: [Template; 6] = [
+        Template::Laravel,
+        Template::LaravelFilament,
+        Template::WordPress,
+        Template::Symfony,
+        Template::Go,
+        Template::Blank,
+    ];
     pub fn label(self) -> &'static str {
         match self {
-            Template::Blank => "Trống (index.php)",
+            Template::Blank => "Blank (index.php)",
             Template::Laravel => "Laravel",
             Template::LaravelFilament => "Laravel + Filament",
             Template::Symfony => "Symfony (webapp)",
             Template::WordPress => "WordPress",
+            Template::Go => "Go (net/http)",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
@@ -34,31 +42,59 @@ impl Template {
             "filament" | "laravel-filament" => Some(Template::LaravelFilament),
             "symfony" => Some(Template::Symfony),
             "wordpress" | "wp" => Some(Template::WordPress),
+            "go" | "golang" => Some(Template::Go),
             _ => None,
         }
     }
     fn needs_db(self) -> bool {
-        !matches!(self, Template::Blank)
+        !matches!(self, Template::Blank | Template::Go)
     }
 }
+
+const GO_MAIN: &str = r#"package main
+
+import (
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"runtime"
+)
+
+func main() {
+	// Rustagon passes the port to listen on in PORT and proxies https://<name>.test to it.
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "8080"
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "Hello from Go %s on %s\n", runtime.Version(), r.Host)
+	})
+	addr := "127.0.0.1:" + port
+	log.Printf("listening on http://%s", addr)
+	log.Fatal(http.ListenAndServe(addr, mux))
+}
+"#;
 
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-/// Chạy lệnh, stream output vào log + status của task.
+/// Run a command, streaming output into the log and task status.
 fn run_stream(core: &Core, task: &TaskHandle, cwd: &Path, program: &Path, args: &[&str]) -> Result<()> {
     crate::info!("$ {} {}", program.display(), args.join(" "));
     let mut cmd = Command::new(program);
     cmd.args(args)
         .current_dir(cwd)
-        .env("PATH", std::env::join_paths(core.tool_paths().into_iter().chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())))?)
+        .env("PATH", core.path_env())
+        .envs(core.tool_env())
         .env("COMPOSER_NO_INTERACTION", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     crate::platform::hide_window(&mut cmd);
-    let mut child = cmd.spawn().with_context(|| format!("Không chạy được {}", program.display()))?;
+    let mut child = cmd.spawn().with_context(|| format!("Cannot run {}", program.display()))?;
     let stderr = child.stderr.take().unwrap();
     let t2 = task.clone();
     let h = std::thread::spawn(move || {
@@ -78,7 +114,7 @@ fn run_stream(core: &Core, task: &TaskHandle, cwd: &Path, program: &Path, args: 
     let _ = h.join();
     let st = child.wait()?;
     if !st.success() {
-        bail!("Lệnh thất bại (exit {:?})", st.code());
+        bail!("Command failed (exit {:?})", st.code());
     }
     Ok(())
 }
@@ -108,17 +144,17 @@ fn set_env(file: &Path, pairs: &[(&str, &str)]) -> Result<()> {
 
 pub fn create(core: &Core, task: &TaskHandle, tpl: Template, name: &str) -> Result<()> {
     if !valid_name(name) {
-        bail!("Tên project chỉ gồm chữ, số, - và _");
+        bail!("Project name may only contain letters, digits, - and _");
     }
     let www = core.www();
     let dir = www.join(name);
     if dir.exists() {
-        bail!("{} đã tồn tại", dir.display());
+        bail!("{} already exists", dir.display());
     }
     let cfg = core.cfg();
     let db = name.replace('-', "_");
     if tpl.needs_db() && cfg.database.kind().is_some() {
-        task.status("Tạo database…");
+        task.status("Creating database...");
         if !core.sup.group_running("database") {
             crate::services::start_group(core, "database")?;
             std::thread::sleep(std::time::Duration::from_secs(2));
@@ -127,7 +163,7 @@ pub fn create(core: &Core, task: &TaskHandle, tpl: Template, name: &str) -> Resu
             core,
             &format!("CREATE DATABASE IF NOT EXISTS `{db}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"),
         )?;
-        crate::info!("Đã tạo database {db}");
+        crate::info!("Created database {db}");
     }
     let domain = format!("{}.{}", crate::vhost::slug(name), cfg.tld);
     let scheme = if cfg.ssl { "https" } else { "http" };
@@ -137,7 +173,7 @@ pub fn create(core: &Core, task: &TaskHandle, tpl: Template, name: &str) -> Resu
             std::fs::write(dir.join("index.php"), format!("<?php\necho '<h1>{name}</h1>';\nphpinfo();\n"))?;
         }
         Template::Laravel | Template::LaravelFilament => {
-            task.status("composer create-project laravel/laravel …");
+            task.status("composer create-project laravel/laravel ...");
             composer(core, task, &www, &["create-project", "laravel/laravel", name, "--prefer-dist"])?;
             if cfg.database.kind().is_some() {
                 set_env(
@@ -156,24 +192,32 @@ pub fn create(core: &Core, task: &TaskHandle, tpl: Template, name: &str) -> Resu
                     ],
                 )?;
                 let php = core.require_exe("php", "php")?;
-                task.status("php artisan migrate …");
+                task.status("php artisan migrate ...");
                 run_stream(core, task, &dir, &php, &["artisan", "migrate", "--force"])?;
             }
             if tpl == Template::LaravelFilament {
-                task.status("composer require filament/filament …");
+                task.status("composer require filament/filament ...");
                 composer(core, task, &dir, &["require", "filament/filament", "-W"])?;
                 let php = core.require_exe("php", "php")?;
                 run_stream(core, task, &dir, &php, &["artisan", "filament:install", "--panels", "--no-interaction"])?;
-                crate::info!("Tạo user admin: cd www/{name} && php artisan make:filament-user");
+                crate::info!("Create an admin user: cd www/{name} && php artisan make:filament-user");
             }
         }
+        Template::Go => {
+            let go = core.require_exe("go", "go")?;
+            std::fs::create_dir_all(&dir)?;
+            task.status("go mod init ...");
+            run_stream(core, task, &dir, &go, &["mod", "init", name])?;
+            std::fs::write(dir.join("main.go"), GO_MAIN)?;
+            std::fs::write(dir.join(".gitignore"), "/tmp\n*.exe\n")?;
+        }
         Template::Symfony => {
-            task.status("composer create-project symfony/skeleton …");
+            task.status("composer create-project symfony/skeleton ...");
             composer(core, task, &www, &["create-project", "symfony/skeleton", name])?;
             composer(core, task, &dir, &["require", "webapp"])?;
         }
         Template::WordPress => {
-            task.status("Tải WordPress…");
+            task.status("Downloading WordPress...");
             let zip = core.paths.tmp().join("wordpress-latest.zip");
             let t = task.clone();
             crate::download::download("https://wordpress.org/latest.zip", &zip, None, &move |d, total| {
@@ -194,10 +238,10 @@ pub fn create(core: &Core, task: &TaskHandle, tpl: Template, name: &str) -> Resu
             }
         }
     }
-    task.status("Cập nhật virtual host…");
+    task.status("Updating virtual hosts...");
     crate::services::reload(core)?;
     let url = format!("{scheme}://{domain}");
-    crate::info!("✔ Project {name} sẵn sàng: {url}");
+    crate::info!("Project {name} is ready: {url}");
     task.status(format!("Xong: {url}"));
     Ok(())
 }

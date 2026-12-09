@@ -1,9 +1,10 @@
-; Bộ cài Rustagon (NSIS 3) — build: makensis /DVERSION=0.1.0 installer\rustagon.nsi
-; Cần có sẵn: target\release\rustagon.exe, target\release\rgn.exe
+; Rustagon installer (NSIS 3)
+; Build: makensis /INPUTCHARSET UTF8 /DVERSION=0.1.0 installer\rustagon.nsi
+; Needs: target\release\rustagon.exe and target\release\rgn.exe
 
 Unicode true
 !include "MUI2.nsh"
-!include "Sections.nsh"
+!include "LogicLib.nsh"
 
 !ifndef VERSION
   !define VERSION "0.1.0"
@@ -18,13 +19,14 @@ InstallDirRegKey HKLM "Software\Rustagon" "InstallDir"
 RequestExecutionLevel admin
 SetCompressor /SOLID lzma
 BrandingText "Rustagon ${VERSION}"
+ShowInstDetails show
 
 !define MUI_ICON "..\assets\rustagon.ico"
 !define MUI_UNICON "..\assets\rustagon.ico"
 !define MUI_ABORTWARNING
 !define MUI_COMPONENTSPAGE_SMALLDESC
 !define MUI_FINISHPAGE_RUN "$INSTDIR\rustagon.exe"
-!define MUI_FINISHPAGE_RUN_TEXT "Mở Rustagon"
+!define MUI_FINISHPAGE_RUN_TEXT "Launch Rustagon"
 
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_COMPONENTS
@@ -33,9 +35,24 @@ BrandingText "Rustagon ${VERSION}"
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
-!insertmacro MUI_LANGUAGE "Vietnamese"
+!insertmacro MUI_LANGUAGE "English"
 
-Section "Rustagon (bắt buộc)" SecCore
+; Download $1 (URL) to $2 (file). Uses curl.exe (built into Windows 10 1803+), which is fast;
+; falls back to PowerShell with the progress bar disabled (the progress bar makes
+; Invoke-WebRequest extremely slow on Windows PowerShell 5.1).
+Function DownloadFile
+  Delete "$2"
+  nsExec::ExecToLog '"$SYSDIR\curl.exe" -L -f -s -S --retry 3 --connect-timeout 30 -o "$2" "$1"'
+  Pop $0
+  ${If} $0 != "0"
+  ${OrIfNot} ${FileExists} "$2"
+    DetailPrint "curl.exe unavailable or failed ($0), trying PowerShell..."
+    nsExec::ExecToLog `powershell -NoProfile -ExecutionPolicy Bypass -Command "$$ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -UseBasicParsing -Uri '$1' -OutFile '$2'"`
+    Pop $0
+  ${EndIf}
+FunctionEnd
+
+Section "Rustagon (required)" SecCore
   SectionIn RO
   SetOutPath "$INSTDIR"
   File "..\target\release\rustagon.exe"
@@ -45,13 +62,15 @@ Section "Rustagon (bắt buộc)" SecCore
   CreateDirectory "$INSTDIR\bin"
   CreateDirectory "$INSTDIR\data"
 
-  ; Cho user thường ghi vào thư mục cài (bin/, data/, www/, logs/ ...) — giống Laragon
+  ; Let normal users write into the install folder (bin, data, www, logs...) - like Laragon
+  DetailPrint "Setting folder permissions..."
   nsExec::ExecToLog 'icacls "$INSTDIR" /grant *S-1-5-32-545:(OI)(CI)M /T /Q'
+  Pop $0
 
   CreateDirectory "$SMPROGRAMS\Rustagon"
   CreateShortCut "$SMPROGRAMS\Rustagon\Rustagon.lnk" "$INSTDIR\rustagon.exe"
-  CreateShortCut "$SMPROGRAMS\Rustagon\Thư mục www.lnk" "$INSTDIR\www"
-  CreateShortCut "$SMPROGRAMS\Rustagon\Gỡ Rustagon.lnk" "$INSTDIR\uninstall.exe"
+  CreateShortCut "$SMPROGRAMS\Rustagon\www folder.lnk" "$INSTDIR\www"
+  CreateShortCut "$SMPROGRAMS\Rustagon\Uninstall Rustagon.lnk" "$INSTDIR\uninstall.exe"
 
   WriteRegStr HKLM "Software\Rustagon" "InstallDir" "$INSTDIR"
   WriteUninstaller "$INSTDIR\uninstall.exe"
@@ -65,57 +84,100 @@ Section "Rustagon (bắt buộc)" SecCore
   WriteRegDWORD HKLM "${UNINST_KEY}" "NoRepair" 1
 SectionEnd
 
-Section "Microsoft Visual C++ Redistributable (PHP/Apache cần)" SecVC
-  DetailPrint "Tải Visual C++ Redistributable x64…"
-  nsExec::ExecToLog 'powershell -NoProfile -ExecutionPolicy Bypass -Command "try { Invoke-WebRequest -UseBasicParsing -Uri https://aka.ms/vc14/vc_redist.x64.exe -OutFile $\"$TEMP\vc_redist.x64.exe$\" } catch { Invoke-WebRequest -UseBasicParsing -Uri https://aka.ms/vs/17/release/vc_redist.x64.exe -OutFile $\"$TEMP\vc_redist.x64.exe$\" }"'
-  IfFileExists "$TEMP\vc_redist.x64.exe" 0 +3
-    ExecWait '"$TEMP\vc_redist.x64.exe" /install /quiet /norestart'
-    Delete "$TEMP\vc_redist.x64.exe"
+Section "Microsoft Visual C++ Runtime (required by PHP/Apache)" SecVC
+  ; Skip when the x64 runtime is already installed
+  SetRegView 64
+  ReadRegDWORD $3 HKLM "SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64" "Installed"
+  ReadRegDWORD $4 HKLM "SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64" "Minor"
+  SetRegView 32
+  ${If} $3 == "1"
+  ${AndIf} $4 >= 50
+    DetailPrint "Visual C++ Runtime already installed (14.$4) - skipping."
+    Return
+  ${EndIf}
+
+  DetailPrint "Downloading Visual C++ Runtime x64 (about 25 MB)..."
+  StrCpy $1 "https://aka.ms/vc14/vc_redist.x64.exe"
+  StrCpy $2 "$TEMP\vc_redist.x64.exe"
+  Call DownloadFile
+  ${IfNot} ${FileExists} "$2"
+    StrCpy $1 "https://aka.ms/vs/17/release/vc_redist.x64.exe"
+    Call DownloadFile
+  ${EndIf}
+  ${If} ${FileExists} "$2"
+    DetailPrint "Installing Visual C++ Runtime..."
+    ExecWait '"$2" /install /quiet /norestart' $0
+    DetailPrint "Visual C++ Runtime installer exit code: $0 (0 or 3010 = OK, 1638 = newer version present)"
+    Delete "$2"
+  ${Else}
+    DetailPrint "Could not download the Visual C++ Runtime. Install it later from https://aka.ms/vc14/vc_redist.x64.exe"
+  ${EndIf}
 SectionEnd
 
-Section "Tải bộ khởi đầu: PHP 8.4, Nginx, MariaDB 11.4, Composer, Adminer, Mailpit" SecStarter
-  DetailPrint "Đang tải các gói (cần Internet, có thể mất vài phút)…"
-  SetOutPath "$INSTDIR"
-  nsExec::ExecToLog '"$INSTDIR\rgn.exe" install cacert php-8.4 nginx-stable mariadb-11.4 composer adminer mailpit'
+!macro InstallPkg ID STEP
+  DetailPrint "[${STEP}/7] Downloading ${ID}..."
+  nsExec::ExecToLog '"$INSTDIR\rgn.exe" install ${ID}'
   Pop $0
-  StrCmp $0 "0" +2
-    DetailPrint "Một số gói tải lỗi — mở Rustagon > tab Gói để tải lại."
+  ${If} $0 != "0"
+    DetailPrint "  ${ID} failed - you can retry later from Rustagon > Packages."
+  ${EndIf}
+!macroend
+
+Section "Starter pack: PHP 8.4, Nginx, MariaDB 11.4, Composer, Adminer, Mailpit" SecStarter
+  SetOutPath "$INSTDIR"
+  DetailPrint "Downloading the starter pack from official sources (needs Internet)..."
+  !insertmacro InstallPkg "cacert" 1
+  !insertmacro InstallPkg "php-8.4" 2
+  !insertmacro InstallPkg "nginx-stable" 3
+  !insertmacro InstallPkg "mariadb-11.4" 4
+  !insertmacro InstallPkg "composer" 5
+  !insertmacro InstallPkg "adminer" 6
+  !insertmacro InstallPkg "mailpit" 7
 SectionEnd
 
-Section "Thêm php, composer, node, mysql… vào PATH" SecPath
+Section "Go (latest stable)" SecGo
+  SetOutPath "$INSTDIR"
+  DetailPrint "Downloading Go from go.dev (about 80 MB)..."
+  nsExec::ExecToLog '"$INSTDIR\rgn.exe" install go'
+  Pop $0
+  ${If} $0 != "0"
+    DetailPrint "  Go failed - you can retry later from Rustagon > Packages."
+  ${EndIf}
+SectionEnd
+
+Section "Add php, composer, go, node, mysql... to PATH" SecPath
+  DetailPrint "Adding $INSTDIR\bin\shims to PATH..."
   nsExec::ExecToLog '"$INSTDIR\rgn.exe" path-add'
+  Pop $0
 SectionEnd
 
-Section "Shortcut ngoài Desktop" SecDesktop
+Section "Desktop shortcut" SecDesktop
   CreateShortCut "$DESKTOP\Rustagon.lnk" "$INSTDIR\rustagon.exe"
 SectionEnd
 
-Section /o "Chạy cùng Windows" SecAutostart
+Section /o "Start with Windows" SecAutostart
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Rustagon" '"$INSTDIR\rustagon.exe" --minimized'
 SectionEnd
 
-LangString DESC_Core ${LANG_VIETNAMESE} "Ứng dụng Rustagon (GUI + CLI rgn)."
-LangString DESC_VC ${LANG_VIETNAMESE} "Thư viện runtime bắt buộc cho PHP và Apache trên Windows. Bỏ chọn nếu máy đã có."
-LangString DESC_Starter ${LANG_VIETNAMESE} "Tải sẵn các thành phần mới nhất từ nguồn chính thức để dùng được ngay."
-LangString DESC_Path ${LANG_VIETNAMESE} "Thêm $INSTDIR\bin\shims vào PATH: gõ php/composer/node ở mọi terminal."
-LangString DESC_Desktop ${LANG_VIETNAMESE} "Tạo shortcut Rustagon ngoài Desktop."
-LangString DESC_Autostart ${LANG_VIETNAMESE} "Khởi động Rustagon (thu nhỏ dưới khay) khi đăng nhập Windows."
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecCore} $(DESC_Core)
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecVC} $(DESC_VC)
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecStarter} $(DESC_Starter)
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecPath} $(DESC_Path)
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecDesktop} $(DESC_Desktop)
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecAutostart} $(DESC_Autostart)
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecCore} "Rustagon app (GUI + rgn command line)."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecVC} "Runtime required by PHP and Apache on Windows. Skipped automatically if already installed."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecStarter} "Download the latest components from official sources so Rustagon is ready to use (about 150 MB)."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecGo} "Go toolchain. Folders in www with a go.mod run as Go apps behind https://<name>.test."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecPath} "Add bin\shims to your PATH so php/composer/go/node work in any terminal."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecDesktop} "Create a Rustagon shortcut on the Desktop."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecAutostart} "Start Rustagon (minimized to the tray) when you sign in."
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 Function .onInit
-  ; Đóng Rustagon đang chạy (nếu có) trước khi ghi đè
+  ; Close a running Rustagon before overwriting it
   nsExec::Exec 'taskkill /IM rustagon.exe /F'
+  Pop $0
 FunctionEnd
 
 Section "Uninstall"
   nsExec::Exec 'taskkill /IM rustagon.exe /F'
+  Pop $0
   Delete "$INSTDIR\rustagon.exe"
   Delete "$INSTDIR\rgn.exe"
   Delete "$INSTDIR\README.md"
@@ -131,6 +193,6 @@ Section "Uninstall"
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Rustagon"
   DeleteRegKey HKLM "${UNINST_KEY}"
   DeleteRegKey HKLM "Software\Rustagon"
-  ; Giữ lại www\, data\ (database) và rustagon.toml để không mất dữ liệu
-  MessageBox MB_OK "Đã gỡ Rustagon. Thư mục www, data (database) và rustagon.toml trong $INSTDIR được giữ lại — xoá tay nếu không cần."
+  ; Keep www\, data\ (databases) and rustagon.toml so nothing is lost
+  MessageBox MB_OK "Rustagon was removed. The www and data (databases) folders and rustagon.toml in $INSTDIR were kept - delete them manually if you no longer need them."
 SectionEnd

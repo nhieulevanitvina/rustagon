@@ -1,5 +1,5 @@
-//! SSL cục bộ kiểu mkcert: 1 Root CA riêng (cài vào Windows 1 lần) + 1 chứng chỉ
-//! chứa mọi domain *.test, tự cấp lại khi thêm/xoá site.
+//! mkcert-style local SSL: a private Root CA (trusted once in Windows) + one
+//! certificate covering every *.test domain, re-issued when sites change.
 
 use anyhow::{Context, Result};
 use rcgen::{
@@ -41,7 +41,7 @@ fn ca_params() -> Result<CertificateParams> {
     Ok(p)
 }
 
-/// Tạo Root CA nếu chưa có. Trả về true nếu vừa tạo mới (cần cài vào Windows).
+/// Create the Root CA if missing. Returns true when newly created (needs trusting).
 pub fn ensure_ca(ssl_dir: &Path) -> Result<bool> {
     let f = files(ssl_dir);
     if f.ca_cert.exists() && f.ca_key.exists() {
@@ -52,12 +52,12 @@ pub fn ensure_ca(ssl_dir: &Path) -> Result<bool> {
     let cert = ca_params()?.self_signed(&key)?;
     std::fs::write(&f.ca_cert, cert.pem())?;
     std::fs::write(&f.ca_key, key.serialize_pem())?;
-    let _ = std::fs::remove_file(&f.names); // buộc cấp lại cert site
-    crate::info!("Đã tạo Root CA: {}", f.ca_cert.display());
+    let _ = std::fs::remove_file(&f.names); // force re-issuing the site cert
+    crate::info!("Created Root CA: {}", f.ca_cert.display());
     Ok(true)
 }
 
-/// Cấp (lại) chứng chỉ cho danh sách domain nếu danh sách thay đổi.
+/// (Re)issue the certificate when the domain list changes.
 pub fn ensure_site_cert(ssl_dir: &Path, domains: &[String]) -> Result<()> {
     ensure_ca(ssl_dir)?;
     let f = files(ssl_dir);
@@ -72,7 +72,7 @@ pub fn ensure_site_cert(ssl_dir: &Path, domains: &[String]) -> Result<()> {
     if f.cert.exists() && f.key.exists() && std::fs::read_to_string(&f.names).ok().as_deref() == Some(sig.as_str()) {
         return Ok(());
     }
-    let ca_key = KeyPair::from_pem(&std::fs::read_to_string(&f.ca_key)?).context("rootCA.key hỏng")?;
+    let ca_key = KeyPair::from_pem(&std::fs::read_to_string(&f.ca_key)?).context("rootCA.key is corrupted")?;
     let issuer = Issuer::new(ca_params()?, &ca_key);
 
     let mut p = CertificateParams::new(all.clone())?;
@@ -85,7 +85,7 @@ pub fn ensure_site_cert(ssl_dir: &Path, domains: &[String]) -> Result<()> {
     p.use_authority_key_identifier_extension = true;
     let now = OffsetDateTime::now_utc();
     p.not_before = now - Duration::days(1);
-    p.not_after = now + Duration::days(800); // < 825 ngày (giới hạn của Apple/Chrome)
+    p.not_after = now + Duration::days(800); // < 825 days (Apple/Chrome limit)
     let key = KeyPair::generate()?;
     let cert = p.signed_by(&key, &issuer)?;
     // fullchain: cert + CA
@@ -93,7 +93,7 @@ pub fn ensure_site_cert(ssl_dir: &Path, domains: &[String]) -> Result<()> {
     std::fs::write(&f.cert, format!("{}{}", cert.pem(), ca_pem))?;
     std::fs::write(&f.key, key.serialize_pem())?;
     std::fs::write(&f.names, sig)?;
-    crate::info!("Đã cấp chứng chỉ SSL cho {} domain", domains.len() + 1);
+    crate::info!("Issued SSL certificate for {} domain(s)", domains.len() + 1);
     Ok(())
 }
 

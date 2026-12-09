@@ -1,14 +1,14 @@
-//! Rustagon — môi trường phát triển PHP cục bộ kiểu Laragon, viết bằng Rust.
+//! Rustagon - a Laragon-style local PHP development environment, written in Rust.
 //!
-//! Cấu trúc thư mục (giống Laragon, portable):
+//! Folder layout (portable, like Laragon):
 //! ```text
 //! C:\rustagon\
 //!   rustagon.exe, rgn.exe, rustagon.toml, catalog.toml
 //!   bin\<kind>\<version>\     (php, nginx, apache, frankenphp, mariadb, ...)
-//!   bin\shims\                (php.cmd, composer.cmd, node.cmd ... — thêm vào PATH)
-//!   etc\                      (cấu hình sinh tự động: nginx, apache, caddy, ssl, apps)
-//!   www\                      (mỗi thư mục con = 1 site  <tên>.test)
-//!   data\                     (dữ liệu MariaDB/MySQL/PostgreSQL/Redis/Mailpit)
+//!   bin\shims\                (php.cmd, composer.cmd, node.cmd ... - add to PATH)
+//!   etc\                      (generated config: nginx, apache, caddy, ssl, apps)
+//!   www\                      (each sub folder = one site  <name>.test)
+//!   data\                     (MariaDB/MySQL/PostgreSQL/Redis/Mailpit data)
 //!   logs\, tmp\
 //! ```
 

@@ -6,15 +6,15 @@ use std::path::{Component, Path, PathBuf};
 
 pub type Progress<'a> = &'a (dyn Fn(u64, Option<u64>) + Sync);
 
-/// Tải file về `dest`, báo tiến độ, kiểm tra sha256 nếu có.
+/// Download to `dest` with progress, verifying sha256 when given.
 pub fn download(url: &str, dest: &Path, sha256: Option<&str>, progress: Progress) -> Result<()> {
-    crate::info!("Tải {url}");
+    crate::info!("Downloading {url}");
     let mut resp = crate::catalog::http()?
         .get(url)
         .send()
-        .with_context(|| format!("Không tải được {url}"))?;
+        .with_context(|| format!("Download failed: {url}"))?;
     if !resp.status().is_success() {
-        bail!("{url} trả về HTTP {}", resp.status());
+        bail!("{url} returned HTTP {}", resp.status());
     }
     let total = resp.content_length();
     let part = dest.with_extension("part");
@@ -38,18 +38,18 @@ pub fn download(url: &str, dest: &Path, sha256: Option<&str>, progress: Progress
         let got = hex::encode(hasher.finalize());
         if !got.eq_ignore_ascii_case(expect) {
             let _ = std::fs::remove_file(&part);
-            bail!("Sai SHA-256 (mong đợi {expect}, nhận {got}) — file tải về bị hỏng");
+            bail!("SHA-256 mismatch (expected {expect}, got {got}) - the download is corrupted");
         }
     }
     std::fs::rename(&part, dest)?;
     Ok(())
 }
 
-/// Giải nén zip vào `target`. Nếu mọi file nằm chung 1 thư mục gốc (vd. `nginx-1.28.0/`),
-/// thư mục đó được bỏ đi để `target` chứa trực tiếp nội dung.
+/// Extract a zip into `target`. If every entry shares one top folder (e.g. `nginx-1.28.0/`),
+/// that folder is stripped so `target` holds the contents directly.
 pub fn extract_zip(zip_path: &Path, target: &Path) -> Result<()> {
     let file = File::open(zip_path)?;
-    let mut zip = zip::ZipArchive::new(file).context("File zip không hợp lệ")?;
+    let mut zip = zip::ZipArchive::new(file).context("Invalid zip file")?;
     let names: Vec<PathBuf> = (0..zip.len())
         .filter_map(|i| zip.by_index(i).ok().and_then(|f| f.enclosed_name()))
         .collect();
@@ -75,14 +75,14 @@ pub fn extract_zip(zip_path: &Path, target: &Path) -> Result<()> {
             if let Some(p) = out.parent() {
                 std::fs::create_dir_all(p)?;
             }
-            let mut o = File::create(&out).with_context(|| format!("Không ghi được {}", out.display()))?;
+            let mut o = File::create(&out).with_context(|| format!("Cannot write {}", out.display()))?;
             std::io::copy(&mut f, &mut o)?;
         }
     }
     Ok(())
 }
 
-/// Thư mục gốc chung (nếu tất cả entry đều nằm trong 1 thư mục và có ít nhất 1 file con).
+/// Common top folder (if all entries live in one folder that has nested files).
 pub fn common_root(names: &[PathBuf]) -> Option<PathBuf> {
     let mut root: Option<PathBuf> = None;
     let mut has_nested = false;

@@ -1,4 +1,4 @@
-//! Quản lý tiến trình dịch vụ: khởi động, dừng êm, tự khởi động lại khi crash.
+//! Service process supervisor: start, graceful stop, auto-restart on crash.
 
 use anyhow::{Result, bail};
 use std::collections::BTreeMap;
@@ -9,18 +9,18 @@ use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct ServiceSpec {
-    /// Mã tiến trình: "web", "php-cgi-0", "mysql", ...
+    /// Process id: "web", "php-cgi-0", "mysql", ...
     pub id: String,
-    /// Nhóm hiển thị trên GUI: "web", "database", "postgres", "redis", "mailpit"
+    /// GUI group: "web", "database", "postgres", "redis", "mailpit"
     pub group: String,
     pub exe: PathBuf,
     pub args: Vec<String>,
     pub cwd: Option<PathBuf>,
     pub env: Vec<(String, String)>,
     pub port: Option<u16>,
-    /// Tự chạy lại khi tiến trình thoát (php-cgi)
+    /// Restart automatically when the process exits (php-cgi)
     pub restart: bool,
-    /// Lệnh dừng êm (vd. mysqladmin shutdown, pg_ctl stop, nginx -s quit)
+    /// Graceful stop command (e.g. mysqladmin shutdown, pg_ctl stop, nginx -s quit)
     pub stop_cmd: Option<(PathBuf, Vec<String>)>,
 }
 
@@ -48,7 +48,7 @@ impl Supervisor {
 
     fn launch(&self, spec: &ServiceSpec) -> Result<Running> {
         if !spec.exe.is_file() {
-            bail!("Không tìm thấy {}", spec.exe.display());
+            bail!("Not found: {}", spec.exe.display());
         }
         let log_path = self
             .logs_dir
@@ -68,7 +68,13 @@ impl Supervisor {
             cmd.env(k, v);
         }
         crate::platform::hide_window(&mut cmd);
-        let child = cmd.spawn().map_err(|e| anyhow::anyhow!("Không chạy được {}: {e}", spec.exe.display()))?;
+        #[cfg(unix)]
+        {
+            // own process group, so stopping kills children too (e.g. the binary built by `go run`)
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let child = cmd.spawn().map_err(|e| anyhow::anyhow!("Cannot start {}: {e}", spec.exe.display()))?;
         #[cfg(windows)]
         let job = {
             let j = crate::platform::Job::new()?;
@@ -92,12 +98,12 @@ impl Supervisor {
         if let Some(p) = spec.port {
             if !crate::platform::port_free(p) {
                 bail!(
-                    "Port {p} đang bị chương trình khác chiếm (Laragon/XAMPP/IIS/Skype?). Tắt chương trình đó hoặc đổi port trong Cài đặt."
+                    "Port {p} is already in use by another program (Laragon/XAMPP/IIS/Skype?). Close it or change the port in Settings."
                 );
             }
         }
         let r = self.launch(&spec)?;
-        crate::info!("▶ {} (pid {})", spec.id, r.child.id());
+        crate::info!("started {} (pid {})", spec.id, r.child.id());
         self.inner.lock().unwrap().insert(spec.id.clone(), r);
         Ok(())
     }
@@ -140,9 +146,13 @@ impl Supervisor {
         }
         #[cfg(windows)]
         r.job.kill();
+        #[cfg(unix)]
+        {
+            let _ = Command::new("kill").args(["-KILL", "--", &format!("-{}", r.child.id())]).status();
+        }
         let _ = r.child.kill();
         let _ = r.child.wait();
-        crate::info!("■ {id}");
+        crate::info!("stopped {id}");
     }
 
     pub fn stop_group(&self, group: &str) {
@@ -154,7 +164,7 @@ impl Supervisor {
             .filter(|r| r.spec.group == group)
             .map(|r| r.spec.id.clone())
             .collect();
-        // Dừng web server trước php-cgi
+        // Stop the web server before php-cgi
         for id in ids.iter().filter(|i| !i.starts_with("php-cgi")) {
             self.stop(id);
         }
@@ -170,8 +180,8 @@ impl Supervisor {
         }
     }
 
-    /// Gọi định kỳ (~1s): khởi động lại tiến trình `restart=true` đã thoát,
-    /// báo lỗi tiến trình khác chết bất thường.
+    /// Call periodically (~1s): restart exited `restart=true` processes and
+    /// report unexpected exits of the others.
     pub fn tick(&self) {
         let mut m = self.inner.lock().unwrap();
         let mut dead = vec![];
@@ -183,18 +193,18 @@ impl Supervisor {
         for (id, code) in dead {
             let r = m.remove(&id).unwrap();
             if r.spec.restart && r.restarts < 1000 {
-                // php-cgi thoát sau N request là bình thường → chạy lại ngay
+                // php-cgi exiting after N requests is normal -> restart right away
                 match self.launch(&r.spec) {
                     Ok(mut nr) => {
                         nr.restarts = r.restarts + 1;
                         m.insert(id, nr);
                     }
-                    Err(e) => crate::error!("Không khởi động lại được {id}: {e}"),
+                    Err(e) => crate::error!("Could not restart {id}: {e}"),
                 }
             } else {
                 let lived = r.started.elapsed().as_secs();
                 crate::error!(
-                    "{id} đã dừng (exit {:?}) sau {lived}s — xem logs/{id}.log",
+                    "{id} stopped (exit {:?}) after {lived}s - see logs/{id}.log",
                     code
                 );
             }

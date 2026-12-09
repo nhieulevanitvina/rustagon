@@ -1,5 +1,5 @@
-//! Danh mục gói có thể tải (giống menu "Quick add" của Laragon).
-//! Lần chạy đầu sẽ ghi ra `catalog.toml` — bạn có thể sửa/thêm phiên bản mà không cần build lại.
+//! Downloadable package catalog (like Laragon's "Quick add" menu).
+//! The first run writes `catalog.toml` - edit it to add versions/URLs without rebuilding.
 
 use anyhow::{Context, Result, anyhow, bail};
 use regex::Regex;
@@ -9,23 +9,25 @@ use std::path::Path;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Source {
-    /// URL cố định.
+    /// Fixed URL.
     Url { url: String, version: String },
-    /// Bản PHP mới nhất của một nhánh, lấy từ windows.php.net/downloads/releases/releases.json
+    /// Latest PHP release of a branch, from windows.php.net/downloads/releases/releases.json
     PhpRelease { minor: String },
-    /// Asset trong release mới nhất trên GitHub (lọc theo regex tên file).
+    /// Asset of the latest GitHub release (matched by file-name regex).
     GithubLatest { repo: String, asset: String },
-    /// Đọc một trang web, lấy phiên bản bằng regex (nhóm 1), ráp vào `url` qua `{v}`.
+    /// Scrape a web page for a version (regex group 1) and insert it into `url` via `{v}`.
     Scrape {
         page: String,
         pattern: String,
         url: String,
-        /// "max" = chọn phiên bản lớn nhất, "first" = khớp đầu tiên, "second" = khớp thứ hai
+        /// "max" = highest version, "first" = first match, "second" = second match
         #[serde(default = "default_pick")]
         pick: String,
     },
-    /// Node.js LTS mới nhất (nodejs.org/dist/index.json)
+    /// Latest Node.js LTS (nodejs.org/dist/index.json)
     NodeLts,
+    /// Latest stable Go release (go.dev/dl/?mode=json)
+    GoLatest,
 }
 
 fn default_pick() -> String {
@@ -34,13 +36,13 @@ fn default_pick() -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Entry {
-    /// Mã duy nhất, dùng cho CLI: `rgn install php-8.4`
+    /// Unique id, used by the CLI: `rgn install php-8.4`
     pub id: String,
-    /// Loại = tên thư mục trong bin/  (php, nginx, apache, frankenphp, mariadb, ...)
+    /// Kind = folder name under bin/  (php, nginx, apache, frankenphp, mariadb, ...)
     pub kind: String,
     pub label: String,
     pub source: Source,
-    /// Nếu là file đơn (composer.phar, adminer.php, cacert.pem): tên file đích
+    /// For single-file packages (composer.phar, adminer.php, cacert.pem): target file name
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub single_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -49,11 +51,11 @@ pub struct Entry {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Catalog {
-    #[serde(rename = "package")]
+    #[serde(rename = "package", default)]
     pub packages: Vec<Entry>,
 }
 
-/// Kết quả phân giải: URL thực tế để tải.
+/// Resolved download.
 #[derive(Debug, Clone)]
 pub struct Resolved {
     pub url: String,
@@ -83,6 +85,20 @@ impl Catalog {
                 },
             )
         };
+        // EDB publishes Windows zip binaries; the download page lists "<ver>-<build>" in its checksum links
+        let pg = |major: &str| {
+            e(
+                &format!("postgresql-{major}"),
+                "postgresql",
+                &format!("PostgreSQL {major} (EDB binaries)"),
+                Source::Scrape {
+                    page: "https://www.enterprisedb.com/download-postgresql-binaries".into(),
+                    pattern: format!(r"postgresql-({}\.\d+-\d+)-windows-x64-binaries\.zip", regex::escape(major)),
+                    url: "https://get.enterprisedb.com/postgresql/postgresql-{v}-windows-x64-binaries.zip".into(),
+                    pick: "max".into(),
+                },
+            )
+        };
         let mut packages = vec![
             php("8.5"),
             php("8.4"),
@@ -107,35 +123,42 @@ impl Catalog {
                 url: "https://www.apachelounge.com/download/{v}.zip".into(),
                 pick: "first".into(),
             }),
-            e("frankenphp", "frankenphp", "FrankenPHP (Caddy + PHP nhúng, native Windows)", Source::GithubLatest {
+            e("frankenphp", "frankenphp", "FrankenPHP (Caddy + embedded PHP, native Windows)", Source::GithubLatest {
                 repo: "php/frankenphp".into(),
                 asset: r"(?i)Win32-vs\d+-x64\.zip$".into(),
             }),
             mariadb("11.8"),
             mariadb("11.4"),
             mariadb("10.11"),
+            e("mysql-8.0", "mysql", "MySQL 8.0", Source::Url {
+                url: "https://cdn.mysql.com/archives/mysql-8.0/mysql-8.0.43-winx64.zip".into(),
+                version: "8.0.43".into(),
+            }),
             e("mysql-8.4", "mysql", "MySQL 8.4 LTS", Source::Url {
                 url: "https://cdn.mysql.com/archives/mysql-8.4/mysql-8.4.6-winx64.zip".into(),
                 version: "8.4.6".into(),
             }),
-            e("postgresql-17", "postgresql", "PostgreSQL 17 (EDB binaries)", Source::Url {
-                url: "https://get.enterprisedb.com/postgresql/postgresql-17.6-1-windows-x64-binaries.zip".into(),
-                version: "17.6".into(),
-            }),
-            e("redis", "redis", "Redis (bản build cho Windows)", Source::GithubLatest {
+            pg("19"),
+            pg("18"),
+            pg("17"),
+            pg("16"),
+            pg("15"),
+            pg("14"),
+            e("redis", "redis", "Redis (Windows build)", Source::GithubLatest {
                 repo: "redis-windows/redis-windows".into(),
                 asset: r"(?i)windows.*x64.*\.zip$".into(),
             }),
-            e("mailpit", "mailpit", "Mailpit (bắt email khi dev)", Source::GithubLatest {
+            e("mailpit", "mailpit", "Mailpit (local mail catcher)", Source::GithubLatest {
                 repo: "axllent/mailpit".into(),
                 asset: r"^mailpit-windows-amd64\.zip$".into(),
             }),
             e("nodejs-lts", "nodejs", "Node.js LTS", Source::NodeLts),
-            e("git", "git", "MinGit (Git tối giản)", Source::GithubLatest {
+            e("go", "go", "Go (latest stable)", Source::GoLatest),
+            e("git", "git", "MinGit (minimal Git)", Source::GithubLatest {
                 repo: "git-for-windows/git".into(),
                 asset: r"^MinGit-[\d.]+-64-bit\.zip$".into(),
             }),
-            e("heidisql", "heidisql", "HeidiSQL portable (quản lý DB)", Source::GithubLatest {
+            e("heidisql", "heidisql", "HeidiSQL portable (database GUI)", Source::GithubLatest {
                 repo: "HeidiSQL/HeidiSQL".into(),
                 asset: r"(?i)64.*portable.*\.zip$".into(),
             }),
@@ -149,43 +172,79 @@ impl Catalog {
             url: "https://getcomposer.org/download/latest-stable/composer.phar".into(),
             version: "latest".into(),
         }, "composer.phar");
-        single("adminer", "adminer", "Adminer (quản lý DB qua web: http://localhost/adminer)", Source::GithubLatest {
+        single("adminer", "adminer", "Adminer (web DB manager: http://localhost/adminer)", Source::GithubLatest {
             repo: "vrana/adminer".into(),
             asset: r"(?i)^adminer-[\d.]+(-en)?\.php$".into(),
         }, "index.php");
-        single("cacert", "cacert", "CA bundle cho PHP/curl/composer (curl.se)", Source::Url {
+        single("cacert", "cacert", "CA bundle for PHP/curl/composer (curl.se)", Source::Url {
             url: "https://curl.se/ca/cacert.pem".into(),
             version: "latest".into(),
         }, "cacert.pem");
         Catalog { packages }
     }
 
-    /// Đọc catalog.toml; nếu chưa có thì ghi bản mặc định.
+    /// Built-in packages merged with the user's `catalog.toml` (user entries win on the same id).
     pub fn load(path: &Path) -> Result<Self> {
-        if path.exists() {
-            let text = std::fs::read_to_string(path)?;
-            let mut cat: Catalog = toml::from_str(&text).context("catalog.toml lỗi cú pháp")?;
-            // Bổ sung gói mới của bản builtin mà file chưa có
-            for b in Self::builtin().packages {
-                if !cat.packages.iter().any(|p| p.id == b.id) {
-                    cat.packages.push(b);
-                }
-            }
-            Ok(cat)
-        } else {
-            let cat = Self::builtin();
-            let text = format!(
-                "# Danh mục gói Rustagon. Sửa URL/phiên bản tuỳ ý.\n# type: url | php_release | github_latest | scrape | node_lts\n\n{}",
-                toml::to_string_pretty(&cat)?
-            );
-            std::fs::write(path, text)?;
-            Ok(cat)
+        let mut cat = Self::builtin();
+        for e in read_user(path)? {
+            cat.upsert(e);
+        }
+        Ok(cat)
+    }
+
+    /// Add/replace one entry in the user's catalog.toml.
+    pub fn save_user_entry(path: &Path, entry: Entry) -> Result<()> {
+        let mut user = Catalog { packages: read_user(path)? };
+        user.upsert(entry);
+        std::fs::write(path, format!("{USER_HEADER}{}", toml::to_string_pretty(&user)?))?;
+        Ok(())
+    }
+
+    /// Add or replace an entry (used by Quick add with "save").
+    pub fn upsert(&mut self, entry: Entry) {
+        match self.packages.iter_mut().find(|p| p.id == entry.id) {
+            Some(p) => *p = entry,
+            None => self.packages.push(entry),
         }
     }
 
     pub fn get(&self, id: &str) -> Option<&Entry> {
         self.packages.iter().find(|p| p.id == id)
     }
+}
+
+const USER_HEADER: &str = r#"# rustagon-catalog: v2
+# Your own packages (Quick add). Built-in packages are always available;
+# an entry here with the same id replaces the built-in one.
+#
+# Source types: url | php_release | github_latest | scrape | node_lts | go_latest
+# Example - an old PHP from the archive:
+#
+# [[package]]
+# id = "php-7.4"
+# kind = "php"
+# label = "PHP 7.4 (archive)"
+# source = { type = "url", url = "https://windows.php.net/downloads/releases/archives/php-7.4.33-nts-Win32-vc15-x64.zip", version = "7.4.33" }
+
+"#;
+
+/// Read the user's catalog.toml (creating it with examples if missing). Files written by
+/// Rustagon < 0.3 held a full copy of the built-ins; they are moved to catalog.old.toml.
+fn read_user(path: &Path) -> Result<Vec<Entry>> {
+    if !path.exists() {
+        std::fs::write(path, USER_HEADER)?;
+        return Ok(vec![]);
+    }
+    let text = std::fs::read_to_string(path)?;
+    if !text.starts_with("# rustagon-catalog: v2") {
+        let old = path.with_file_name("catalog.old.toml");
+        std::fs::rename(path, &old)?;
+        std::fs::write(path, USER_HEADER)?;
+        crate::info!("Old catalog.toml moved to {} (built-ins are now kept in the app)", old.display());
+        return Ok(vec![]);
+    }
+    let c: Catalog = toml::from_str(&text).context("catalog.toml has a syntax error")?;
+    Ok(c.packages)
 }
 
 pub fn http() -> Result<reqwest::blocking::Client> {
@@ -197,14 +256,14 @@ pub fn http() -> Result<reqwest::blocking::Client> {
 }
 
 fn get_text(url: &str) -> Result<String> {
-    let r = http()?.get(url).send().with_context(|| format!("Không kết nối được {url}"))?;
+    let r = http()?.get(url).send().with_context(|| format!("Cannot connect to {url}"))?;
     if !r.status().is_success() {
-        bail!("{url} trả về HTTP {}", r.status());
+        bail!("{url} returned HTTP {}", r.status());
     }
     Ok(r.text()?)
 }
 
-/// So sánh phiên bản dạng 1.2.10 > 1.2.9
+/// Version ordering: 1.2.10 > 1.2.9
 pub fn version_key(v: &str) -> Vec<u64> {
     v.split(|c: char| !c.is_ascii_digit())
         .filter(|s| !s.is_empty())
@@ -229,7 +288,7 @@ pub fn pick_version(text: &str, pattern: &str, pick: &str) -> Result<String> {
         "second" => uniq.get(1).or(uniq.first()).cloned(),
         _ => uniq.into_iter().max_by(|a, b| version_key(a).cmp(&version_key(b))),
     }
-    .ok_or_else(|| anyhow!("Không tìm thấy phiên bản khớp mẫu {pattern}"))
+    .ok_or_else(|| anyhow!("No version matching {pattern}"))
 }
 
 pub fn resolve(entry: &Entry) -> Result<Resolved> {
@@ -245,7 +304,7 @@ pub fn resolve(entry: &Entry) -> Result<Resolved> {
             let json: serde_json::Value = serde_json::from_str(&get_text(&url)?)?;
             let re = Regex::new(asset)?;
             let tag = json["tag_name"].as_str().unwrap_or("latest").trim_start_matches('v').to_string();
-            let assets = json["assets"].as_array().ok_or_else(|| anyhow!("Release của {repo} không có assets"))?;
+            let assets = json["assets"].as_array().ok_or_else(|| anyhow!("Release of {repo} has no assets"))?;
             for a in assets {
                 let name = a["name"].as_str().unwrap_or_default();
                 if re.is_match(name) {
@@ -256,7 +315,7 @@ pub fn resolve(entry: &Entry) -> Result<Resolved> {
                     });
                 }
             }
-            bail!("Không có file nào khớp {asset} trong release mới nhất của {repo}")
+            bail!("No asset matching {asset} in the latest release of {repo}")
         }
         Source::Scrape { page, pattern, url, pick } => {
             let v = pick_version(&get_text(page)?, pattern, pick)?;
@@ -267,7 +326,7 @@ pub fn resolve(entry: &Entry) -> Result<Resolved> {
             let rel = json
                 .as_array()
                 .and_then(|a| a.iter().find(|r| r["lts"].is_string()))
-                .ok_or_else(|| anyhow!("Không tìm thấy Node LTS"))?;
+                .ok_or_else(|| anyhow!("Node LTS not found"))?;
             let v = rel["version"].as_str().unwrap_or_default();
             Ok(Resolved {
                 url: format!("https://nodejs.org/dist/{v}/node-{v}-win-x64.zip"),
@@ -275,11 +334,15 @@ pub fn resolve(entry: &Entry) -> Result<Resolved> {
                 sha256: None,
             })
         }
+        Source::GoLatest => {
+            let json: serde_json::Value = serde_json::from_str(&get_text("https://go.dev/dl/?mode=json")?)?;
+            resolve_go_json(&json)
+        }
     }
 }
 
 fn clean_version(v: &str) -> String {
-    // "httpd-2.4.65-250724-win64-VS17" → "2.4.65"
+    // "httpd-2.4.65-250724-win64-VS17" -> "2.4.65"
     Regex::new(r"\d+\.\d+(\.\d+)?")
         .ok()
         .and_then(|re| re.find(v).map(|m| m.as_str().to_string()))
@@ -287,14 +350,14 @@ fn clean_version(v: &str) -> String {
 }
 
 pub fn resolve_php_json(json: &serde_json::Value, minor: &str) -> Result<Resolved> {
-    let rel = json.get(minor).ok_or_else(|| anyhow!("windows.php.net không còn bản PHP {minor} (có thể đã hết hỗ trợ — dùng type=url với link trong /archives/)"))?;
+    let rel = json.get(minor).ok_or_else(|| anyhow!("windows.php.net no longer lists PHP {minor} (probably end-of-life - use type=url with a link from /archives/)"))?;
     let version = rel["version"].as_str().unwrap_or(minor).to_string();
-    let obj = rel.as_object().ok_or_else(|| anyhow!("releases.json sai định dạng"))?;
+    let obj = rel.as_object().ok_or_else(|| anyhow!("Unexpected releases.json format"))?;
     let (_, build) = obj
         .iter()
         .find(|(k, _)| k.starts_with("nts-") && k.ends_with("-x64"))
-        .ok_or_else(|| anyhow!("Không có bản NTS x64 cho PHP {minor}"))?;
-    let path = build["zip"]["path"].as_str().ok_or_else(|| anyhow!("Thiếu zip.path"))?;
+        .ok_or_else(|| anyhow!("No NTS x64 build for PHP {minor}"))?;
+    let path = build["zip"]["path"].as_str().ok_or_else(|| anyhow!("Missing zip.path"))?;
     Ok(Resolved {
         url: format!("https://windows.php.net/downloads/releases/{path}"),
         version,
@@ -302,9 +365,44 @@ pub fn resolve_php_json(json: &serde_json::Value, minor: &str) -> Result<Resolve
     })
 }
 
+/// Pick the Windows amd64 zip of the first stable release in go.dev's JSON.
+pub fn resolve_go_json(json: &serde_json::Value) -> Result<Resolved> {
+    let rel = json
+        .as_array()
+        .and_then(|a| a.iter().find(|r| r["stable"].as_bool() == Some(true)))
+        .ok_or_else(|| anyhow!("No stable Go release found"))?;
+    let file = rel["files"]
+        .as_array()
+        .and_then(|f| {
+            f.iter().find(|x| x["os"] == "windows" && x["arch"] == "amd64" && x["kind"] == "archive")
+        })
+        .ok_or_else(|| anyhow!("No Windows amd64 zip in the latest Go release"))?;
+    let name = file["filename"].as_str().unwrap_or_default();
+    Ok(Resolved {
+        url: format!("https://go.dev/dl/{name}"),
+        version: rel["version"].as_str().unwrap_or("go").trim_start_matches("go").to_string(),
+        sha256: file["sha256"].as_str().map(str::to_string),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn go_json() {
+        let j: serde_json::Value = serde_json::from_str(
+            r#"[{"version":"go1.25.5","stable":true,"files":[
+                {"filename":"go1.25.5.src.tar.gz","os":"","arch":"","kind":"source","sha256":"x"},
+                {"filename":"go1.25.5.windows-amd64.msi","os":"windows","arch":"amd64","kind":"installer","sha256":"y"},
+                {"filename":"go1.25.5.windows-amd64.zip","os":"windows","arch":"amd64","kind":"archive","sha256":"z"}]}]"#,
+        )
+        .unwrap();
+        let r = resolve_go_json(&j).unwrap();
+        assert_eq!(r.url, "https://go.dev/dl/go1.25.5.windows-amd64.zip");
+        assert_eq!(r.version, "1.25.5");
+        assert_eq!(r.sha256.as_deref(), Some("z"));
+    }
 
     #[test]
     fn php_json() {
@@ -325,6 +423,9 @@ mod tests {
         let p = r"/download/nginx-(\d+\.\d+\.\d+)\.zip";
         assert_eq!(pick_version(html, p, "first").unwrap(), "1.29.3");
         assert_eq!(pick_version(html, p, "second").unwrap(), "1.28.0");
+        let edb = r#"href="https://get.enterprisedb.com/postgresql/postgresql-19.0-3-windows-x64-binaries.zip.sha256" postgresql-18.7-1-windows-x64-binaries.zip"#;
+        assert_eq!(pick_version(edb, r"postgresql-(19\.\d+-\d+)-windows-x64-binaries\.zip", "max").unwrap(), "19.0-3");
+        assert_eq!(clean_version("19.0-3"), "19.0");
         let idx = "mariadb-11.4.2/ mariadb-11.4.10/ mariadb-11.4.9/";
         assert_eq!(pick_version(idx, r"mariadb-(11\.4\.\d+)/", "max").unwrap(), "11.4.10");
         assert_eq!(clean_version("httpd-2.4.65-250724-win64-VS17"), "2.4.65");
@@ -341,5 +442,25 @@ mod tests {
         let back: Catalog = toml::from_str(&s).unwrap();
         assert_eq!(back.packages.len(), c.packages.len());
         assert!(back.get("frankenphp").is_some());
+    }
+
+    #[test]
+    fn user_catalog_overrides() {
+        let dir = std::env::temp_dir().join(format!("rgn-cat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("catalog.toml");
+        let _ = std::fs::remove_file(&p);
+        let n = Catalog::load(&p).unwrap().packages.len();
+        assert!(std::fs::read_to_string(&p).unwrap().starts_with("# rustagon-catalog: v2"));
+        let mut x = Catalog::builtin().get("postgresql-17").unwrap().clone();
+        x.label = "PG17 custom".into();
+        Catalog::save_user_entry(&p, x).unwrap();
+        let mut y = Catalog::builtin().get("composer").unwrap().clone();
+        y.id = "php-7.4".into();
+        Catalog::save_user_entry(&p, y).unwrap();
+        let c = Catalog::load(&p).unwrap();
+        assert_eq!(c.packages.len(), n + 1);
+        assert_eq!(c.get("postgresql-17").unwrap().label, "PG17 custom");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

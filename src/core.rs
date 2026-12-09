@@ -6,13 +6,28 @@ use anyhow::{Result, anyhow};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
-/// Tác vụ nền (tải gói, tạo app...) để GUI hiển thị tiến độ.
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> Result<()> {
+    std::fs::create_dir_all(to)?;
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
+        let p = e.path();
+        let t = to.join(e.file_name());
+        if p.is_dir() {
+            copy_dir(&p, &t)?;
+        } else {
+            std::fs::copy(&p, &t)?;
+        }
+    }
+    Ok(())
+}
+
+/// Background task (download, quick app...) with progress for the GUI.
 #[derive(Debug, Clone)]
 pub struct TaskInfo {
     pub id: u64,
     pub title: String,
     pub status: String,
-    /// 0..1, hoặc < 0 nếu không xác định
+    /// 0..1, or < 0 when unknown
     pub progress: f32,
     pub done: bool,
     pub error: Option<String>,
@@ -70,6 +85,15 @@ impl Core {
         self.cfg.read().unwrap().clone()
     }
 
+    /// Re-read rustagon.toml after it was edited by hand.
+    pub fn reload_cfg(&self) -> Result<()> {
+        let c = Config::load(&self.paths.config_file())?;
+        *self.cfg.write().unwrap() = c;
+        self.write_shims()?;
+        crate::info!("Reloaded rustagon.toml");
+        Ok(())
+    }
+
     pub fn update_cfg(&self, f: impl FnOnce(&mut Config)) -> Result<()> {
         let mut c = self.cfg.write().unwrap();
         f(&mut c);
@@ -83,9 +107,9 @@ impl Core {
         }
     }
 
-    // ───────────── Phiên bản đã cài ─────────────
+    // ------------- Installed versions -------------
 
-    /// Danh sách thư mục đã cài của một loại (mới nhất trước).
+    /// Installed version folders of a kind (newest first).
     pub fn installed(&self, kind: &str) -> Vec<String> {
         let mut v: Vec<String> = std::fs::read_dir(self.paths.bin_kind(kind))
             .map(|rd| {
@@ -99,7 +123,7 @@ impl Core {
         v
     }
 
-    /// Thư mục phiên bản đang dùng (theo cấu hình, hoặc bản mới nhất đã cài).
+    /// Active version folder (from settings, else newest installed).
     pub fn current_dir(&self, kind: &str) -> Option<PathBuf> {
         let installed = self.installed(kind);
         let sel = self.cfg().selected.get(kind).cloned();
@@ -109,13 +133,13 @@ impl Core {
 
     pub fn require_dir(&self, kind: &str) -> Result<PathBuf> {
         self.current_dir(kind)
-            .ok_or_else(|| anyhow!("Chưa cài {kind}. Vào tab \"Gói\" (hoặc `rgn install {kind}`) để tải."))
+            .ok_or_else(|| anyhow!("{kind} is not installed. Open the Packages tab (or run `rgn install {kind}`) to download it."))
     }
 
-    /// Tìm file thực thi trong phiên bản đang dùng: require_exe("php", "php-cgi")
+    /// Find an executable in the active version: require_exe("php", "php-cgi")
     pub fn require_exe(&self, kind: &str, name: &str) -> Result<PathBuf> {
         let dir = self.require_dir(kind)?;
-        find_file(&dir, &exe(name), 3).ok_or_else(|| anyhow!("Không thấy {} trong {}", exe(name), dir.display()))
+        find_file(&dir, &exe(name), 3).ok_or_else(|| anyhow!("{} not found in {}", exe(name), dir.display()))
     }
 
     pub fn find_exe(&self, kind: &str, name: &str) -> Option<PathBuf> {
@@ -124,24 +148,24 @@ impl Core {
 
     pub fn use_version(&self, kind: &str, dir_name: &str) -> Result<()> {
         if !self.installed(kind).iter().any(|d| d == dir_name) {
-            anyhow::bail!("{kind}: chưa cài {dir_name}");
+            anyhow::bail!("{kind}: {dir_name} is not installed");
         }
         self.update_cfg(|c| {
             c.selected.insert(kind.to_string(), dir_name.to_string());
         })?;
         self.write_shims()?;
-        crate::info!("Đã chuyển {kind} → {dir_name}");
+        crate::info!("Switched {kind} to {dir_name}");
         Ok(())
     }
 
     pub fn remove_version(&self, kind: &str, dir_name: &str) -> Result<()> {
         let p = self.paths.bin_kind(kind).join(dir_name);
         std::fs::remove_dir_all(&p)?;
-        crate::info!("Đã xoá {}", p.display());
+        crate::info!("Removed {}", p.display());
         Ok(())
     }
 
-    // ───────────── Cài gói ─────────────
+    // ------------- Package install -------------
 
     pub fn install(&self, id: &str, progress: crate::download::Progress) -> Result<PathBuf> {
         let entry: Entry = self
@@ -150,12 +174,12 @@ impl Core {
             .unwrap()
             .get(id)
             .cloned()
-            .ok_or_else(|| anyhow!("Không có gói '{id}' trong catalog.toml"))?;
+            .ok_or_else(|| anyhow!("Package '{id}' is not in catalog.toml"))?;
         let r = catalog::resolve(&entry)?;
         let dir_name = format!("{}-{}", entry.kind, r.version);
         let target = self.paths.bin_kind(&entry.kind).join(&dir_name);
         if target.exists() {
-            crate::info!("{dir_name} đã có — cài lại");
+            crate::info!("{dir_name} already exists - reinstalling");
             std::fs::remove_dir_all(&target)?;
         }
         let fname = r.url.rsplit('/').next().unwrap_or("download.bin").to_string();
@@ -176,7 +200,83 @@ impl Core {
             })?;
         }
         self.write_shims()?;
-        crate::info!("✔ Đã cài {} → {}", entry.label, target.display());
+        crate::info!("Installed {} -> {}", entry.label, target.display());
+        Ok(target)
+    }
+
+    /// Quick add (like Laragon's): install from a URL or a local zip / file / folder into
+    /// bin/<kind>/<kind>-<version>. With `save`, a URL is remembered in catalog.toml.
+    pub fn quick_add(
+        &self,
+        kind: &str,
+        version: &str,
+        src: &str,
+        save: bool,
+        progress: crate::download::Progress,
+    ) -> Result<PathBuf> {
+        let clean = |s: &str| -> String {
+            s.trim().chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')).collect()
+        };
+        let (kind, version) = (clean(kind).to_lowercase(), clean(version));
+        if kind.is_empty() || version.is_empty() {
+            anyhow::bail!("Kind and version are required (e.g. kind = postgresql, version = 19.0)");
+        }
+        let src = src.trim().trim_matches('"');
+        let dir_name = format!("{kind}-{version}");
+        let target = self.paths.bin_kind(&kind).join(&dir_name);
+        if target.exists() {
+            anyhow::bail!("{} already exists - delete it first", target.display());
+        }
+        let is_url = src.starts_with("http://") || src.starts_with("https://");
+        let fname = if is_url {
+            src.rsplit('/').next().unwrap_or("download").split('?').next().unwrap_or("download").to_string()
+        } else {
+            std::path::Path::new(src).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+        };
+        let local = if is_url {
+            let tmp = self.paths.tmp().join(if fname.is_empty() { "download.zip" } else { &fname });
+            crate::download::download(src, &tmp, None, progress)?;
+            tmp
+        } else {
+            PathBuf::from(src)
+        };
+        if !local.exists() {
+            anyhow::bail!("Not found: {}", local.display());
+        }
+        let is_zip = fname.to_lowercase().ends_with(".zip");
+        if local.is_dir() {
+            copy_dir(&local, &target)?;
+        } else if is_zip {
+            crate::download::extract_zip(&local, &target)?;
+        } else {
+            std::fs::create_dir_all(&target)?;
+            std::fs::copy(&local, target.join(&fname))?;
+        }
+        if is_url {
+            let _ = std::fs::remove_file(&local);
+        }
+        self.post_install(&kind, &target)?;
+        if !self.cfg().selected.contains_key(&kind) {
+            self.update_cfg(|c| {
+                c.selected.insert(kind.clone(), dir_name.clone());
+            })?;
+        }
+        if save && is_url {
+            Catalog::save_user_entry(
+                &self.paths.catalog_file(),
+                Entry {
+                    id: dir_name.clone(),
+                    kind: kind.clone(),
+                    label: format!("{kind} {version} (quick add)"),
+                    source: catalog::Source::Url { url: src.to_string(), version: version.clone() },
+                    single_file: if is_zip { None } else { Some(fname.clone()) },
+                    note: None,
+                },
+            )?;
+            *self.catalog.write().unwrap() = Catalog::load(&self.paths.catalog_file())?;
+        }
+        self.write_shims()?;
+        crate::info!("Quick add: installed {dir_name} -> {}", target.display());
         Ok(target)
     }
 
@@ -186,7 +286,7 @@ impl Core {
                 crate::phpini::ensure_ini(dir, &self.ini_context())?;
             }
             "composer" => {
-                // composer.bat cạnh composer.phar
+                // composer.bat next to composer.phar
                 std::fs::write(dir.join("composer.bat"), "@php \"%~dp0composer.phar\" %*\r\n")?;
             }
             _ => {}
@@ -203,13 +303,43 @@ impl Core {
         }
     }
 
-    /// Các thư mục đưa vào PATH cho Terminal.
+    /// Folders prepended to PATH for the Terminal.
     pub fn tool_paths(&self) -> Vec<PathBuf> {
         let mut v = vec![self.paths.shims()];
         for kind in ["php", "composer", "nodejs"] {
             if let Some(d) = self.current_dir(kind) {
                 v.push(d);
             }
+        }
+        if let Some(go) = self.find_exe("go", "go").and_then(|p| p.parent().map(|x| x.to_path_buf())) {
+            v.push(go);
+        }
+        // Anything you Quick-add under a custom kind (bin/<kind>/<version>) is put on the
+        // Terminal PATH too (its folder and its bin/ sub folder).
+        const KNOWN: &[&str] = &[
+            "php", "nginx", "apache", "frankenphp", "mariadb", "mysql", "postgresql", "redis", "mailpit", "nodejs",
+            "composer", "go", "git", "heidisql", "adminer", "cacert", "shims",
+        ];
+        if let Ok(rd) = std::fs::read_dir(self.paths.bin()) {
+            let mut kinds: Vec<String> = rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+            kinds.sort();
+            for k in kinds.iter().filter(|k| !KNOWN.contains(&k.as_str())) {
+                if let Some(d) = self.current_dir(k) {
+                    if d.join("bin").is_dir() {
+                        v.push(d.join("bin"));
+                    }
+                    v.push(d);
+                }
+            }
+        }
+        if self.cfg().isolate {
+            // global tools installed through Rustagon stay inside its folder
+            let d = self.paths.data();
+            v.push(d.join("go").join("bin")); // go install
+            v.push(d.join("npm")); // npm install -g
+            v.push(d.join("composer").join("vendor").join("bin")); // composer global require
+        } else if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+            v.push(PathBuf::from(home).join("go").join("bin"));
         }
         if let Some(git) = self.find_exe("git", "git") {
             if let Some(p) = git.parent() {
@@ -224,20 +354,63 @@ impl Core {
         v
     }
 
-    /// bin/shims/*.cmd → trỏ tới phiên bản đang dùng. Thêm bin/shims vào PATH 1 lần là đủ.
+    /// Environment for services, apps, processes, Quick App commands and the Terminal:
+    /// isolation variables (when `isolate = true`) + your `[env]` table from rustagon.toml.
+    pub fn tool_env(&self) -> Vec<(String, String)> {
+        let c = self.cfg();
+        let mut v: Vec<(String, String)> = vec![];
+        if c.isolate {
+            let d = self.paths.data();
+            let t = self.paths.tmp();
+            let s = |p: PathBuf| p.to_string_lossy().to_string();
+            v.extend([
+                ("GOPATH".to_string(), s(d.join("go"))),
+                ("GOMODCACHE".to_string(), s(d.join("go").join("pkg").join("mod"))),
+                ("GOCACHE".to_string(), s(t.join("go-build"))),
+                ("GOENV".to_string(), s(self.paths.etc_of("go").join("env"))),
+                ("COMPOSER_HOME".to_string(), s(d.join("composer"))),
+                ("COMPOSER_CACHE_DIR".to_string(), s(t.join("composer-cache"))),
+                ("npm_config_cache".to_string(), s(t.join("npm-cache"))),
+                ("npm_config_prefix".to_string(), s(d.join("npm"))),
+                ("YARN_CACHE_FOLDER".to_string(), s(t.join("yarn-cache"))),
+            ]);
+        }
+        for (k, val) in &c.env {
+            v.retain(|(k2, _)| !k2.eq_ignore_ascii_case(k));
+            v.push((k.clone(), val.clone()));
+        }
+        v
+    }
+
+    /// PATH value for child processes: Rustagon tools first, then the system PATH.
+    pub fn path_env(&self) -> std::ffi::OsString {
+        let mut v = self.tool_paths();
+        if let Some(old) = std::env::var_os("PATH") {
+            v.extend(std::env::split_paths(&old));
+        }
+        std::env::join_paths(v).unwrap_or_default()
+    }
+
+    /// bin/shims/*.cmd point to the active versions. Add bin/shims to PATH once.
     pub fn write_shims(&self) -> Result<()> {
         let dir = self.paths.shims();
         std::fs::create_dir_all(&dir)?;
         for e in std::fs::read_dir(&dir)?.flatten() {
             let _ = std::fs::remove_file(e.path());
         }
+        // _env.cmd: Rustagon PATH + isolation/[env] variables; every shim loads it inside setlocal,
+        // so nothing leaks into your own cmd session.
+        let mut env_cmd = String::from("@rem Generated by Rustagon\r\n");
+        let tools: Vec<String> = self.tool_paths().iter().map(|p| p.display().to_string()).collect();
+        env_cmd.push_str(&format!("@set \"PATH={};%PATH%\"\r\n", tools.join(";")));
+        for (k, v) in self.tool_env() {
+            env_cmd.push_str(&format!("@set \"{k}={v}\"\r\n"));
+        }
+        std::fs::write(dir.join("_env.cmd"), env_cmd)?;
         let shim = |name: &str, target: Option<PathBuf>, call: bool| -> Result<()> {
             if let Some(t) = target {
-                let body = if call {
-                    format!("@call \"{}\" %*\r\n", t.display())
-                } else {
-                    format!("@\"{}\" %*\r\n", t.display())
-                };
+                let run = if call { format!("call \"{}\" %*", t.display()) } else { format!("\"{}\" %*", t.display()) };
+                let body = format!("@echo off\r\nsetlocal\r\ncall \"%~dp0_env.cmd\"\r\n{run}\r\nexit /b %ERRORLEVEL%\r\n");
                 std::fs::write(dir.join(format!("{name}.cmd")), body)?;
             }
             Ok(())
@@ -246,7 +419,11 @@ impl Core {
         if let (Some(php), Some(c)) = (self.find_exe("php", "php"), self.current_dir("composer")) {
             std::fs::write(
                 dir.join("composer.cmd"),
-                format!("@\"{}\" \"{}\" %*\r\n", php.display(), c.join("composer.phar").display()),
+                format!(
+                    "@echo off\r\nsetlocal\r\ncall \"%~dp0_env.cmd\"\r\n\"{}\" \"{}\" %*\r\nexit /b %ERRORLEVEL%\r\n",
+                    php.display(),
+                    c.join("composer.phar").display()
+                ),
             )?;
         }
         shim("frankenphp", self.find_exe("frankenphp", "frankenphp"), false)?;
@@ -266,10 +443,12 @@ impl Core {
         shim("psql", self.find_exe("postgresql", "psql"), false)?;
         shim("redis-cli", self.find_exe("redis", "redis-cli"), false)?;
         shim("git", self.find_exe("git", "git"), false)?;
+        shim("go", self.find_exe("go", "go"), false)?;
+        shim("gofmt", self.find_exe("go", "gofmt"), false)?;
         Ok(())
     }
 
-    // ───────────── Tác vụ nền ─────────────
+    // ------------- Background tasks -------------
 
     pub fn spawn_task<F>(&self, title: impl Into<String>, f: F)
     where

@@ -6,7 +6,7 @@ fn main() {
         res.set("ProductName", "Rustagon");
         res.set("FileDescription", "Rustagon - Local PHP dev environment");
         if let Err(e) = res.compile() {
-            println!("cargo:warning=Không nhúng được icon: {e}");
+            println!("cargo:warning=Could not embed icon: {e}");
         }
     }
 }
