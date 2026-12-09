@@ -40,7 +40,21 @@ enum Cmd {
     /// Select a version: rgn use php php-8.3.20
     Use { kind: String, version: String },
     /// Create a project: rgn new laravel blog | filament | wordpress | symfony | go | blank
-    New { template: String, name: String },
+    New {
+        template: String,
+        name: String,
+        /// auto | mariadb | mysql | postgres | none
+        #[arg(long, default_value = "auto")]
+        db: String,
+    },
+    /// Create a database: rgn db mariadb shop | rgn db postgres shop
+    Db { engine: String, name: String },
+    /// Uninstall a version: rgn remove php php-8.3.29
+    Remove { kind: String, version: String },
+    /// Service autostart (Start All): rgn auto mariadb on
+    Auto { group: String, state: String },
+    /// Choose the web server: rgn web nginx | apache | frankenphp
+    Web { server: String },
     /// Enable/disable a PHP extension: rgn ext on redis
     Ext { action: String, name: String },
     /// Trust the Rustagon Root CA in Windows (no HTTPS warnings)
@@ -62,11 +76,15 @@ fn main() -> Result<()> {
     let core = Core::open(Paths::detect(), true)?;
     match cli.cmd {
         Cmd::Up { groups } => {
+            // no groups = like Start All: every installed service with Auto ticked
             let groups: Vec<String> = if groups.is_empty() {
-                services::GROUPS.iter().map(|s| s.to_string()).collect()
+                services::GROUPS.iter().filter(|g| services::group_enabled(&core, g)).map(|s| s.to_string()).collect()
             } else {
                 groups
             };
+            if groups.is_empty() {
+                bail!("Nothing to start - install services first (rgn list / rgn install ...)");
+            }
             for g in &groups {
                 if let Err(e) = services::start_group(&core, g) {
                     eprintln!("ERROR {g}: {e:#}");
@@ -89,10 +107,27 @@ fn main() -> Result<()> {
             let c = core.cfg();
             println!("Root folder : {}", core.paths.root.display());
             println!("Web server  : {}", c.web_server.label());
-            println!("Database    : {}", c.database.label());
-            for kind in ["php", c.web_server.kind(), c.database.kind().unwrap_or("-"), "composer", "nodejs", "go"] {
-                let cur = core.current_dir(kind).and_then(|d| d.file_name().map(|n| n.to_string_lossy().to_string()));
-                println!("  {kind:<11}: {}", cur.unwrap_or_else(|| "(not installed)".into()));
+            println!("Services (installed; [x] = Auto / Start All):");
+            for g in services::GROUPS {
+                if !services::group_available(&core, g) {
+                    continue;
+                }
+                let ver = services::group_kind(&core, g)
+                    .and_then(|k| core.current_dir(k))
+                    .and_then(|d| d.file_name().map(|n| n.to_string_lossy().to_string()))
+                    .unwrap_or_default();
+                println!(
+                    "  [{}] {:<16} {:<22} port {}",
+                    if services::group_autostart(&core, g) { "x" } else { " " },
+                    services::group_label(&core, g),
+                    ver,
+                    services::group_ports(&core, g)
+                );
+            }
+            for kind in ["php", "composer", "nodejs", "go"] {
+                if let Some(d) = core.current_dir(kind) {
+                    println!("  {kind:<20} {}", d.file_name().unwrap().to_string_lossy());
+                }
             }
             let sites = rustagon::vhost::site_list(&core);
             println!("Sites ({}):", sites.len());
@@ -166,13 +201,37 @@ fn main() -> Result<()> {
                 println!("{:<50} {}{}", label, path.display(), if path.exists() { "" } else { "  (not created yet)" });
             }
         }
-        Cmd::New { template, name } => {
+        Cmd::Remove { kind, version } => core.remove_version(&kind, &version)?,
+        Cmd::Db { engine, name } => {
+            let e = quickapp::DbEngine::parse(&engine).and_then(|e| e.group()).ok_or_else(|| anyhow::anyhow!("engine: mariadb | mysql | postgres"))?;
+            services::wait_ready(&core, e, 5).map_err(|_| anyhow::anyhow!("{e} is not running - start it first (rgn up {e})"))?;
+            if e == "postgres" {
+                services::pg_exec(&core, &format!("CREATE DATABASE \"{name}\";"))?;
+            } else {
+                services::mysql_exec(&core, e, &format!("CREATE DATABASE IF NOT EXISTS `{name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"))?;
+            }
+            println!("OK: database {name} created in {e}");
+        }
+        Cmd::Auto { group, state } => {
+            services::set_group_autostart(&core, &group, matches!(state.as_str(), "on" | "1" | "true" | "yes"))?
+        }
+        Cmd::Web { server } => {
+            let w = match server.to_lowercase().as_str() {
+                "nginx" => rustagon::config::WebServer::Nginx,
+                "apache" | "httpd" => rustagon::config::WebServer::Apache,
+                "frankenphp" | "caddy" => rustagon::config::WebServer::FrankenPHP,
+                _ => bail!("nginx | apache | frankenphp"),
+            };
+            core.update_cfg(|c| c.web_server = w)?;
+        }
+        Cmd::New { template, name, db } => {
+            let engine = quickapp::DbEngine::parse(&db).ok_or_else(|| anyhow::anyhow!("--db auto | mariadb | mysql | postgres | none"))?;
             let tpl = quickapp::Template::parse(&template).ok_or_else(|| anyhow::anyhow!("Template: laravel | filament | wordpress | symfony | go | blank"))?;
             let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let d2 = done.clone();
             let c2 = core.clone();
             core.spawn_task(format!("Create {name}"), move |t| {
-                let r = quickapp::create(&c2, t, tpl, &name);
+                let r = quickapp::create(&c2, t, tpl, &name, engine);
                 d2.store(true, std::sync::atomic::Ordering::SeqCst);
                 r
             });
@@ -186,7 +245,7 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Ext { action, name } => {
-            let dir = core.require_dir("php")?;
+            let dir = core.home_of("php").ok_or_else(|| anyhow::anyhow!("PHP is not installed"))?;
             rustagon::phpini::set_extension(&dir, &name, matches!(action.as_str(), "on" | "enable" | "1"))?;
             println!("OK {name}: {action} (restart the web server to apply)");
         }

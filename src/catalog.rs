@@ -125,7 +125,8 @@ impl Catalog {
             }),
             e("frankenphp", "frankenphp", "FrankenPHP (Caddy + embedded PHP, native Windows)", Source::GithubLatest {
                 repo: "php/frankenphp".into(),
-                asset: r"(?i)Win32-vs\d+-x64\.zip$".into(),
+                // official name: frankenphp-windows-x86_64.zip (older builds: ...-Win32-vs17-x64.zip)
+                asset: r"(?i)^frankenphp-windows-x86_64\.zip$|windows.*x86_64.*\.zip$|Win32-vs\d+-x64\.zip$".into(),
             }),
             mariadb("11.8"),
             mariadb("11.4"),

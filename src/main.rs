@@ -3,7 +3,7 @@
 
 use eframe::egui::{self, Color32, RichText};
 use rustagon::catalog;
-use rustagon::config::{Config, Database, WebServer};
+use rustagon::config::{Config, WebServer};
 use rustagon::quickapp::Template;
 use rustagon::{Core, paths::Paths, phpini, platform, services, vhost};
 use std::collections::BTreeMap;
@@ -29,6 +29,26 @@ enum Tab {
     Php,
     Settings,
     Logs,
+}
+
+#[derive(Default)]
+struct Snap {
+    /// Dashboard rows (only services that are installed / defined)
+    groups: Vec<GroupRow>,
+    /// kind -> (installed versions, active version)
+    installed: BTreeMap<String, (Vec<String>, Option<String>)>,
+    kinds: Vec<String>,
+    /// per catalog entry: versions installed from it
+    entry_installed: Vec<Vec<String>>,
+}
+
+struct GroupRow {
+    g: &'static str,
+    label: String,
+    kind: Option<&'static str>,
+    ports: String,
+    auto: bool,
+    crash: Option<String>,
 }
 
 enum TrayCmd {
@@ -64,6 +84,9 @@ struct App {
     qa_src: String,
     qa_save: bool,
     extra_domains_text: String,
+    confirm_remove: Option<(String, String)>,
+    snap: Snap,
+    quick_db: rustagon::quickapp::DbEngine,
 }
 
 // ----------------------------- icon -----------------------------
@@ -199,6 +222,9 @@ impl App {
             qa_src: String::new(),
             qa_save: true,
             extra_domains_text: String::new(),
+            confirm_remove: None,
+            snap: Snap::default(),
+            quick_db: rustagon::quickapp::DbEngine::Auto,
             core,
         };
         let _ = app.core.write_shims();
@@ -209,12 +235,52 @@ impl App {
         app
     }
 
+    /// Re-read disk state (installed versions, sites, service status) a few times per second
+    /// instead of on every frame - file access is slow on Windows (Defender scans).
     fn refresh(&mut self) {
-        self.sites = vhost::site_list(&self.core);
-        for g in services::GROUPS {
-            self.status.insert(g.to_string(), self.core.sup.group_running(g));
+        let core = &self.core;
+        self.sites = vhost::site_list(core);
+        let mut snap = Snap::default();
+        let mut kinds: Vec<String> = std::fs::read_dir(core.paths.bin())
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| e.path().is_dir())
+                    .map(|e| e.file_name().to_string_lossy().to_string())
+                    .filter(|k| k != "shims")
+                    .collect()
+            })
+            .unwrap_or_default();
+        kinds.sort();
+        for k in &kinds {
+            let cur = core.current_dir(k).and_then(|d| d.file_name().map(|n| n.to_string_lossy().to_string()));
+            snap.installed.insert(k.clone(), (core.installed(k), cur));
         }
+        snap.kinds = kinds;
+        for g in services::GROUPS {
+            let running = core.sup.group_running(g);
+            self.status.insert(g.to_string(), running);
+            if services::group_available(core, g) {
+                snap.groups.push(GroupRow {
+                    g,
+                    label: services::group_label(core, g),
+                    kind: services::group_kind(core, g),
+                    ports: services::group_ports(core, g),
+                    auto: services::group_autostart(core, g),
+                    crash: if running { None } else { core.sup.crash_of(g) },
+                });
+            }
+        }
+        if self.tab == Tab::Packages {
+            let cat = core.catalog.read().unwrap().clone();
+            snap.entry_installed = cat.packages.iter().map(|p| core.installed_for_entry(p)).collect();
+        }
+        self.snap = snap;
         self.last_refresh = Instant::now();
+    }
+
+    /// Ask for a refresh on the next frame (after an action changed something).
+    fn dirty(&mut self) {
+        self.last_refresh = Instant::now() - Duration::from_secs(10);
     }
 
     fn start_all(&self) {
@@ -259,9 +325,11 @@ impl App {
             self.error = Some(format!("Cannot open terminal: {e}"));
         }
     }
-    fn open_database_tool(&self) {
+    fn open_database_tool(&mut self) {
         if let Some(h) = self.core.find_exe("heidisql", "heidisql") {
             let _ = std::process::Command::new(h).spawn();
+        } else if self.core.installed("adminer").is_empty() {
+            self.error = Some("No database tool installed - install HeidiSQL or Adminer in the Packages tab.".into());
         } else {
             let c = self.core.cfg();
             let port = if c.http_port == 80 { String::new() } else { format!(":{}", c.http_port) };
@@ -295,32 +363,71 @@ impl App {
 
     fn ui_dashboard(&mut self, ui: &mut egui::Ui) {
         let cfg = self.core.cfg();
-        egui::Grid::new("svc").num_columns(7).spacing([16.0, 10.0]).striped(true).show(ui, |ui| {
+        let rows: Vec<(&'static str, String, Option<&'static str>, String, bool, Option<String>)> = self
+            .snap
+            .groups
+            .iter()
+            .map(|r| (r.g, r.label.clone(), r.kind, r.ports.clone(), r.auto, r.crash.clone()))
+            .collect();
+        if rows.is_empty() {
+            ui.add_space(20.0);
+            ui.group(|ui| {
+                ui.label(RichText::new("Nothing installed yet").size(16.0).strong());
+                ui.label("Open the Packages tab and install what you want to run, for example:");
+                ui.label("  - a web server: Nginx, Apache or FrankenPHP");
+                ui.label("  - PHP (any version; several can be installed side by side)");
+                ui.label("  - databases: MariaDB, MySQL and/or PostgreSQL (they can run at the same time)");
+                ui.label("Each installed service then appears here with Start / Stop and its config files.");
+                if ui.button("Open Packages").clicked() {
+                    self.tab = Tab::Packages;
+                }
+            });
+            return;
+        }
+        egui::Grid::new("svc").num_columns(8).spacing([14.0, 10.0]).striped(true).show(ui, |ui| {
             ui.strong("");
+            ui.strong("Auto").on_hover_text("Started by Start All");
             ui.strong("Service");
             ui.strong("Version");
             ui.strong("Port");
             ui.strong("");
             ui.strong("");
+            ui.strong("");
             ui.end_row();
-            for g in services::GROUPS {
-                if !services::group_enabled(&self.core, g) {
-                    continue;
-                }
-                let running = *self.status.get(*g).unwrap_or(&false);
-                ui.label(RichText::new("●").size(18.0).color(if running { Color32::from_rgb(22, 163, 74) } else { Color32::GRAY }));
-                let mut label = services::group_label(&self.core, g);
-                if *g == "web" && cfg.web_server.needs_php_cgi() {
-                    label.push_str(" + PHP");
-                }
-                ui.label(RichText::new(label).strong());
-                // Version picker
-                if let Some(kind) = services::group_kind(&self.core, g) {
-                    self.version_combo(ui, kind, &format!("ver-{g}"));
+            for (g, label, kind, ports, auto0, crash) in &rows {
+                let g = *g;
+                let running = *self.status.get(g).unwrap_or(&false);
+                let dot = ui.label(RichText::new("●").size(18.0).color(if running {
+                    Color32::from_rgb(22, 163, 74)
+                } else if crash.is_some() {
+                    Color32::from_rgb(185, 28, 28)
                 } else {
-                    ui.label("");
+                    Color32::GRAY
+                }));
+                if let Some(msg) = crash {
+                    dot.on_hover_text(format!("Stopped unexpectedly:\n{msg}"));
                 }
-                ui.label(services::group_ports(&self.core, g));
+                let mut auto = *auto0;
+                if g == "apps" {
+                    ui.add_enabled(false, egui::Checkbox::new(&mut auto, "")).on_disabled_hover_text("Go apps start with the web server");
+                } else if ui.checkbox(&mut auto, "").changed() {
+                    if let Err(e) = services::set_group_autostart(&self.core, g, auto) {
+                        self.error = Some(e.to_string());
+                    }
+                    self.dirty();
+                }
+                if g == "web" {
+                    self.web_server_combo(ui, running);
+                } else {
+                    ui.label(RichText::new(label).strong());
+                }
+                match kind {
+                    Some(kind) if g != "procs" => self.version_combo(ui, kind, &format!("ver-{g}"), Some(g)),
+                    _ => {
+                        ui.label("");
+                    }
+                }
+                ui.label(ports);
                 if running {
                     if ui.button("■ Stop").clicked() {
                         self.group_action(g, "Stop");
@@ -344,13 +451,19 @@ impl App {
                 .response
                 .on_hover_text("Open config files / logs");
                 ui.end_row();
+                // PHP sits right under the web server it feeds
+                if g == "web" && cfg.web_server.needs_php_cgi() {
+                    ui.label("");
+                    ui.label("");
+                    ui.label(RichText::new("  PHP").strong()).on_hover_text("php-cgi workers used by Nginx/Apache");
+                    self.version_combo(ui, "php", "ver-php-dash", Some("web"));
+                    ui.label(format!("{}-{}", cfg.php_cgi_port, cfg.php_cgi_port + cfg.php_cgi_workers.max(1) as u16 - 1));
+                    ui.end_row();
+                }
             }
         });
-        if cfg.web_server.needs_php_cgi() {
-            ui.horizontal(|ui| {
-                ui.label("PHP:");
-                self.version_combo(ui, "php", "ver-php-dash");
-            });
+        if cfg.web_server.needs_php_cgi() && rows.iter().any(|r| r.0 == "web") && !self.snap.installed.contains_key("php") {
+            ui.colored_label(ORANGE, format!("⚠ {} needs PHP - install a PHP version in Packages.", cfg.web_server.label()));
         }
         if self.web_needs_restart {
             ui.colored_label(ORANGE, "⚠ Changes pending - click Reload to apply.");
@@ -364,13 +477,13 @@ impl App {
                 if ui.add(big("■ Stop All")).clicked() {
                     self.stop_all();
                 }
-            } else if ui.add(big("▶ Start All").fill(ORANGE.gamma_multiply(0.25))).clicked() {
+            } else if ui.add(big("▶ Start All").fill(ORANGE.gamma_multiply(0.25))).on_hover_text("Starts every service with Auto ticked").clicked() {
                 self.start_all();
             }
             if ui.add(big("🌐 Web")).clicked() {
                 self.open_web();
             }
-            if ui.add(big("🗄 Database")).clicked() {
+            if ui.add(big("🗄 Database")).on_hover_text("HeidiSQL if installed, else Adminer").clicked() {
                 self.open_database_tool();
             }
             if ui.add(big("⌨ Terminal")).clicked() {
@@ -379,50 +492,42 @@ impl App {
             if ui.add(big("📁 Root")).clicked() {
                 platform::open(&self.core.www().display().to_string());
             }
-            if ui.add(big("⟳ Reload")).on_hover_text("Rescan www/, regenerate vhosts/SSL/hosts").clicked() {
+            if ui.add(big("⟳ Reload")).on_hover_text("Re-read rustagon.toml, rescan www/, regenerate vhosts/SSL/hosts").clicked() {
                 self.reload();
             }
-            if cfg.mailpit && ui.add(big("✉ Mail")).clicked() {
+            if rows.iter().any(|r| r.0 == "mailpit") && ui.add(big("✉ Mail")).clicked() {
                 platform::open(&format!("http://localhost:{}", cfg.mailpit_ui_port));
             }
         });
         ui.add_space(8.0);
         ui.label(RichText::new(format!("Folder: {}", self.core.paths.root.display())).small().weak());
-        let missing: Vec<&str> = ["php", cfg.web_server.kind(), "composer", "cacert"]
-            .into_iter()
-            .chain(cfg.database.kind())
-            .chain(self.sites.iter().any(|s| s.app.as_ref().map(|a| a.kind == "go").unwrap_or(false)).then_some("go"))
-            .filter(|k| !(*k == "php" && !cfg.web_server.needs_php_cgi()) && self.core.installed(k).is_empty())
-            .collect();
-        if !missing.is_empty() {
-            ui.add_space(8.0);
-            ui.group(|ui| {
-                ui.colored_label(ORANGE, format!("Not installed: {}", missing.join(", ")));
-                if ui.button("⬇ Download starter pack (latest versions)").clicked() {
-                    self.install_starter(&missing);
-                }
-            });
-        }
     }
 
-    fn install_starter(&self, kinds: &[&str]) {
-        let cat = self.core.catalog.read().unwrap().clone();
-        let mut ids = vec![];
-        for k in kinds {
-            if let Some(p) = cat.packages.iter().find(|p| p.kind == *k) {
-                ids.push(p.id.clone());
+    /// Web server type picker (only installed servers); switching restarts the web group if running.
+    fn web_server_combo(&mut self, ui: &mut egui::Ui, running: bool) {
+        let cfg = self.core.cfg();
+        let installed = services::installed_web_servers(&self.core);
+        let mut chosen = None;
+        egui::ComboBox::from_id_salt("web-kind").selected_text(RichText::new(cfg.web_server.label()).strong()).show_ui(ui, |ui| {
+            for w in &installed {
+                if ui.selectable_label(*w == cfg.web_server, w.label()).clicked() {
+                    chosen = Some(*w);
+                }
             }
-        }
-        for extra in ["adminer"] {
-            if self.core.installed(extra).is_empty() {
-                ids.push(extra.into());
+        });
+        if let Some(w) = chosen {
+            if w != cfg.web_server {
+                let c = self.core.clone();
+                self.core.spawn_task(format!("Switch web server to {}", w.label()), move |_| {
+                    services::stop_group(&c, "web");
+                    c.update_cfg(|x| x.web_server = w)?;
+                    if running {
+                        services::start_group(&c, "web")?;
+                    }
+                    Ok(())
+                });
+                self.ext_cache = None;
             }
-        }
-        if self.core.cfg().mailpit && self.core.installed("mailpit").is_empty() {
-            ids.push("mailpit".into());
-        }
-        for id in ids {
-            self.install(&id);
         }
     }
 
@@ -438,18 +543,15 @@ impl App {
                 }
                 t2.status(format!("{:.1} MB", done as f64 / 1e6));
             })?;
-            t.status("Xong");
+            t.status("Done");
             Ok(())
         });
     }
 
-    fn version_combo(&mut self, ui: &mut egui::Ui, kind: &str, id: &str) {
-        let installed = self.core.installed(kind);
-        let current = self
-            .core
-            .current_dir(kind)
-            .and_then(|d| d.file_name().map(|n| n.to_string_lossy().to_string()))
-            .unwrap_or_else(|| "(not installed)".into());
+    /// Version picker. If the service using it is running it is restarted on the new version.
+    fn version_combo(&mut self, ui: &mut egui::Ui, kind: &str, id: &str, group: Option<&str>) {
+        let (installed, current) = self.snap.installed.get(kind).cloned().unwrap_or_default();
+        let current = current.unwrap_or_else(|| "(not installed)".into());
         let mut chosen = None;
         egui::ComboBox::from_id_salt(id).selected_text(&current).show_ui(ui, |ui| {
             for v in &installed {
@@ -458,7 +560,7 @@ impl App {
                 }
             }
             if installed.is_empty() {
-                ui.label("Download it in the Packages tab");
+                ui.label("Install it in the Packages tab");
             }
         });
         if let Some(v) = chosen {
@@ -466,7 +568,12 @@ impl App {
                 match self.core.use_version(kind, &v) {
                     Ok(_) => {
                         self.ext_cache = None;
-                        self.web_needs_restart = true;
+                        self.dirty();
+                        if let Some(g) = group {
+                            if self.core.sup.group_running(g) {
+                                self.group_action(g, "Restart");
+                            }
+                        }
                     }
                     Err(e) => self.error = Some(e.to_string()),
                 }
@@ -485,12 +592,20 @@ impl App {
             });
             ui.add(egui::TextEdit::singleline(&mut self.quick_name).hint_text("project-name").desired_width(180.0));
             ui.label(format!(".{}", cfg.tld));
+            ui.label("DB:");
+            egui::ComboBox::from_id_salt("qdb").selected_text(self.quick_db.label()).show_ui(ui, |ui| {
+                for e in rustagon::quickapp::DbEngine::ALL {
+                    ui.selectable_value(&mut self.quick_db, e, e.label());
+                }
+            })
+            .response
+            .on_hover_text("Auto = first installed of MariaDB, MySQL, PostgreSQL");
             let ok = rustagon::quickapp::valid_name(&self.quick_name);
             if ui.add_enabled(ok, egui::Button::new("Create")).clicked() {
                 let c = self.core.clone();
-                let (tpl, name) = (self.quick_tpl, self.quick_name.clone());
+                let (tpl, name, db) = (self.quick_tpl, self.quick_name.clone(), self.quick_db);
                 self.core.spawn_task(format!("Create {} ({})", name, tpl.label()), move |t| {
-                    rustagon::quickapp::create(&c, t, tpl, &name)
+                    rustagon::quickapp::create(&c, t, tpl, &name, db)
                 });
                 self.quick_name.clear();
             }
@@ -625,56 +740,115 @@ impl App {
     }
 
     fn ui_packages(&mut self, ui: &mut egui::Ui) {
-        self.ui_quick_add(ui);
-        ui.horizontal(|ui| {
-            ui.label("Built-in packages download the latest versions from official sources. Your own entries live in catalog.toml.");
-            if ui.small_button("Open catalog.toml").clicked() {
-                platform::open(&self.core.paths.catalog_file().display().to_string());
+        // Packages being downloaded right now (to disable their Install button)
+        let busy: Vec<String> = self
+            .core
+            .tasks
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|t| !t.done)
+            .map(|t| t.title.clone())
+            .collect();
+        let mut action: Option<(String, String, &'static str)> = None; // (kind, dir, "use"/"remove")
+        egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+            self.ui_quick_add(ui);
+
+            // ---------------- Installed ----------------
+            ui.heading("Installed");
+            let kinds = self.snap.kinds.clone();
+            let mut any = false;
+            egui::Grid::new("installed").num_columns(5).striped(true).spacing([14.0, 6.0]).show(ui, |ui| {
+                for kind in &kinds {
+                    let (versions, current) = self.snap.installed.get(kind).cloned().unwrap_or_default();
+                    for v in versions {
+                        any = true;
+                        ui.label(RichText::new(kind).strong());
+                        ui.label(&v);
+                        if current.as_deref() == Some(v.as_str()) {
+                            ui.label(RichText::new("✔ active").color(Color32::from_rgb(22, 163, 74)));
+                        } else if ui.small_button("Use").on_hover_text("Make this the active version").clicked() {
+                            action = Some((kind.clone(), v.clone(), "use"));
+                        }
+                        if ui.small_button("📁").on_hover_text("Open folder").clicked() {
+                            platform::open(&self.core.paths.bin_kind(kind).join(&v).display().to_string());
+                        }
+                        let confirming = self.confirm_remove.as_ref() == Some(&(kind.clone(), v.clone()));
+                        if confirming {
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add(egui::Button::new(RichText::new("Confirm uninstall").color(Color32::WHITE)).fill(Color32::from_rgb(185, 28, 28)))
+                                    .clicked()
+                                {
+                                    action = Some((kind.clone(), v.clone(), "remove"));
+                                }
+                                if ui.small_button("Cancel").clicked() {
+                                    self.confirm_remove = None;
+                                }
+                            });
+                        } else if ui.small_button("🗑 Uninstall").on_hover_text("Delete this version (data in data\\ is kept)").clicked() {
+                            self.confirm_remove = Some((kind.clone(), v.clone()));
+                        }
+                        ui.end_row();
+                    }
+                }
+            });
+            if !any {
+                ui.label(RichText::new("Nothing installed yet - pick what you need below.").weak());
             }
-        });
-        let cat = self.core.catalog.read().unwrap().clone();
-        let mut action: Option<(String, String, bool)> = None; // (kind, dir, remove?)
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            egui::Grid::new("pkgs").num_columns(3).striped(true).spacing([12.0, 8.0]).show(ui, |ui| {
-                let mut last_kind = String::new();
-                for p in &cat.packages {
+            ui.add_space(12.0);
+
+            // ---------------- Available ----------------
+            ui.horizontal(|ui| {
+                ui.heading("Available");
+                ui.label(RichText::new("(latest version from the official source)").weak());
+                if ui.small_button("Open catalog.toml").on_hover_text("Your own package entries").clicked() {
+                    platform::open(&self.core.paths.catalog_file().display().to_string());
+                }
+            });
+            let cat = self.core.catalog.read().unwrap().clone();
+            egui::Grid::new("pkgs").num_columns(3).striped(true).spacing([14.0, 6.0]).show(ui, |ui| {
+                for (i, p) in cat.packages.iter().enumerate() {
                     ui.label(RichText::new(&p.label).strong());
-                    if ui.button("⬇ Install").clicked() {
+                    let mine = self.snap.entry_installed.get(i).cloned().unwrap_or_default();
+                    ui.label(if mine.is_empty() {
+                        RichText::new("-").weak()
+                    } else {
+                        RichText::new(format!("installed: {}", mine.join(", "))).color(Color32::from_rgb(22, 163, 74))
+                    });
+                    let downloading = busy.iter().any(|t| t == &format!("Install {}", p.id));
+                    let label = if downloading {
+                        "Downloading..."
+                    } else if mine.is_empty() {
+                        "⬇ Install"
+                    } else {
+                        "⬇ Install latest"
+                    };
+                    if ui
+                        .add_enabled(!downloading, egui::Button::new(label))
+                        .on_hover_text("Downloads the newest release of this line; an existing identical version is replaced")
+                        .clicked()
+                    {
                         self.install(&p.id);
                     }
-                    if p.kind != last_kind {
-                        let current = self.core.current_dir(&p.kind).and_then(|d| d.file_name().map(|n| n.to_string_lossy().to_string()));
-                        ui.horizontal_wrapped(|ui| {
-                            for v in self.core.installed(&p.kind) {
-                                let is_cur = current.as_deref() == Some(v.as_str());
-                                let txt = if is_cur { RichText::new(format!("✔ {v}")).color(Color32::from_rgb(22, 163, 74)) } else { RichText::new(&v) };
-                                ui.menu_button(txt, |ui| {
-                                    if ui.button("Use this version").clicked() {
-                                        action = Some((p.kind.clone(), v.clone(), false));
-                                        ui.close();
-                                    }
-                                    if ui.button("Delete").clicked() {
-                                        action = Some((p.kind.clone(), v.clone(), true));
-                                        ui.close();
-                                    }
-                                });
-                            }
-                        });
-                    } else {
-                        ui.label("");
-                    }
-                    last_kind = p.kind.clone();
                     ui.end_row();
                 }
             });
         });
-        if let Some((kind, dir, remove)) = action {
-            let r = if remove { self.core.remove_version(&kind, &dir) } else { self.core.use_version(&kind, &dir) };
-            if let Err(e) = r {
-                self.error = Some(e.to_string());
+        if let Some((kind, dir, what)) = action {
+            let r = if what == "remove" { self.core.remove_version(&kind, &dir) } else { self.core.use_version(&kind, &dir) };
+            self.confirm_remove = None;
+            self.dirty();
+            match r {
+                Ok(_) => {
+                    self.error = None;
+                    self.ext_cache = None;
+                    if what == "use" {
+                        self.web_needs_restart = true;
+                    }
+                }
+                Err(e) => self.error = Some(e.to_string()),
             }
-            self.web_needs_restart = true;
-            self.ext_cache = None;
         }
     }
 
@@ -683,9 +857,9 @@ impl App {
         let kind = if cfg.web_server == WebServer::FrankenPHP { "frankenphp" } else { "php" };
         ui.horizontal(|ui| {
             ui.label(if kind == "php" { "PHP version:" } else { "FrankenPHP (embedded PHP):" });
-            self.version_combo(ui, kind, "ver-php-tab");
+            self.version_combo(ui, kind, "ver-php-tab", Some("web"));
         });
-        let Some(dir) = self.core.current_dir(kind) else {
+        let Some(dir) = self.core.home_of(kind) else {
             ui.label("PHP is not installed.");
             return;
         };
@@ -735,24 +909,13 @@ impl App {
     fn ui_settings(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
             let d = &mut self.draft;
-            ui.heading("Web server");
-            ui.horizontal(|ui| {
-                for w in WebServer::ALL {
-                    ui.radio_value(&mut d.web_server, w, w.label());
-                }
-            });
-            if d.web_server == WebServer::FrankenPHP {
-                ui.label(RichText::new("FrankenPHP ships its own embedded PHP (no php-cgi needed). Native Windows support since v1.12.").small().weak());
-            }
-            ui.heading("Database");
-            ui.horizontal(|ui| {
-                for db in [Database::MariaDB, Database::MySQL, Database::None] {
-                    ui.radio_value(&mut d.database, db, db.label());
-                }
-            });
-            ui.checkbox(&mut d.postgres, "PostgreSQL");
-            ui.checkbox(&mut d.redis, "Redis");
-            ui.checkbox(&mut d.mailpit, "Mailpit (catch all mail sent from PHP)");
+            ui.label(
+                RichText::new(
+                    "Which web server, PHP version and databases run is chosen on the Dashboard \
+                     (they appear there once installed in Packages; Auto = started by Start All).",
+                )
+                .weak(),
+            );
             ui.add_space(6.0);
             ui.heading("Virtual host & SSL");
             ui.checkbox(&mut d.auto_vhosts, "Auto virtual host for every folder in www/");
@@ -794,6 +957,7 @@ impl App {
             );
             ui.add_space(6.0);
             ui.heading("Port");
+            ui.checkbox(&mut d.listen_lan, "Listen on LAN (reach sites from other devices; Windows Firewall will ask once)");
             egui::Grid::new("ports").num_columns(4).show(ui, |ui| {
                 let port = |ui: &mut egui::Ui, label: &str, v: &mut u16| {
                     ui.label(label);
@@ -802,10 +966,12 @@ impl App {
                 port(ui, "HTTP", &mut d.http_port);
                 port(ui, "HTTPS", &mut d.https_port);
                 ui.end_row();
-                port(ui, "MySQL/MariaDB", &mut d.mysql_port);
-                port(ui, "PostgreSQL", &mut d.postgres_port);
+                port(ui, "MariaDB", &mut d.mariadb_port);
+                port(ui, "MySQL", &mut d.mysql_port);
                 ui.end_row();
+                port(ui, "PostgreSQL", &mut d.postgres_port);
                 port(ui, "Redis", &mut d.redis_port);
+                ui.end_row();
                 port(ui, "php-cgi (first)", &mut d.php_cgi_port);
                 ui.end_row();
                 port(ui, "Mailpit SMTP", &mut d.mailpit_smtp_port);
@@ -840,10 +1006,18 @@ impl App {
                     let mut new = self.draft.clone();
                     // keep what is only editable in rustagon.toml (you may have changed it by hand)
                     if let Ok(disk) = Config::load(&self.core.paths.config_file()) {
+                        // ...and what the Dashboard changes directly
                         new.env = disk.env;
                         new.extra_args = disk.extra_args;
                         new.processes = disk.processes;
                         new.selected = disk.selected;
+                        new.web_server = disk.web_server;
+                        new.web = disk.web;
+                        new.mariadb = disk.mariadb;
+                        new.mysql = disk.mysql;
+                        new.postgres = disk.postgres;
+                        new.redis = disk.redis;
+                        new.mailpit = disk.mailpit;
                     }
                     let changed_server = new.web_server != self.core.cfg().web_server;
                     if changed_server && self.core.sup.group_running("web") {
@@ -999,24 +1173,28 @@ impl eframe::App for App {
                     (Tab::Settings, "Settings"),
                     (Tab::Logs, "Log"),
                 ] {
-                    ui.selectable_value(&mut self.tab, t, name);
+                    if ui.selectable_value(&mut self.tab, t, name).changed() {
+                        self.dirty();
+                    }
                 }
             });
             ui.add_space(4.0);
         });
+        // errors live in the bottom panel so they never shift the page under the mouse
         egui::Panel::bottom("tasks").show(ui, |ui| {
-            self.ui_tasks(ui);
-            ui.add_space(2.0);
-        });
-        egui::CentralPanel::default().show(ui, |ui| {
             if let Some(err) = self.error.clone() {
-                ui.horizontal(|ui| {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
                     ui.colored_label(Color32::from_rgb(185, 28, 28), format!("✖ {err}"));
                     if ui.small_button("OK").clicked() {
                         self.error = None;
                     }
                 });
             }
+            self.ui_tasks(ui);
+            ui.add_space(2.0);
+        });
+        egui::CentralPanel::default().show(ui, |ui| {
             match self.tab {
                 Tab::Dashboard => self.ui_dashboard(ui),
                 Tab::Sites => self.ui_sites(ui),

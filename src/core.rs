@@ -6,6 +6,18 @@ use anyhow::{Result, anyhow};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
+const MARKER: &str = ".rustagon-package";
+
+/// Remember which catalog entry a version folder came from (for the Packages tab).
+fn write_marker(dir: &std::path::Path, id: &str, source: &str) {
+    let _ = std::fs::write(dir.join(MARKER), format!("id = {id:?}\nsource = {source:?}\n"));
+}
+
+fn read_marker(dir: &std::path::Path) -> Option<String> {
+    let t: toml::Table = std::fs::read_to_string(dir.join(MARKER)).ok()?.parse().ok()?;
+    t.get("id")?.as_str().map(str::to_string)
+}
+
 fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> Result<()> {
     std::fs::create_dir_all(to)?;
     for e in std::fs::read_dir(from)? {
@@ -158,11 +170,79 @@ impl Core {
         Ok(())
     }
 
-    pub fn remove_version(&self, kind: &str, dir_name: &str) -> Result<()> {
-        let p = self.paths.bin_kind(kind).join(dir_name);
-        std::fs::remove_dir_all(&p)?;
-        crate::info!("Removed {}", p.display());
+    /// Service group that runs a package kind (to refuse deleting files that are in use).
+    fn group_using(&self, kind: &str) -> Option<&'static str> {
+        let c = self.cfg();
+        match kind {
+            "php" if c.web_server.needs_php_cgi() => Some("web"),
+            "nginx" | "apache" | "frankenphp" if c.web_server.kind() == kind => Some("web"),
+            "mariadb" => Some("mariadb"),
+            "mysql" => Some("mysql"),
+            "postgresql" => Some("postgres"),
+            "redis" => Some("redis"),
+            "mailpit" => Some("mailpit"),
+            "go" => Some("apps"),
+            _ => None,
+        }
+    }
+
+    fn ensure_not_running(&self, kind: &str, dir_name: &str) -> Result<()> {
+        let is_current = self
+            .current_dir(kind)
+            .and_then(|d| d.file_name().map(|n| n == dir_name))
+            .unwrap_or(false);
+        if let Some(g) = self.group_using(kind) {
+            if is_current && self.sup.group_running(g) {
+                anyhow::bail!("{dir_name} is in use - stop {} first", crate::services::group_label(self, g));
+            }
+        }
         Ok(())
+    }
+
+    /// Uninstall one installed version (data folders in data\ are kept).
+    pub fn remove_version(&self, kind: &str, dir_name: &str) -> Result<()> {
+        self.ensure_not_running(kind, dir_name)?;
+        let p = self.paths.bin_kind(kind).join(dir_name);
+        std::fs::remove_dir_all(&p).map_err(|e| anyhow!("Cannot delete {} ({e}) - is a program still using it?", p.display()))?;
+        if self.cfg().selected.get(kind).map(|s| s == dir_name).unwrap_or(false) {
+            self.update_cfg(|c| {
+                c.selected.remove(kind);
+            })?;
+        }
+        // remove the now-empty bin\<kind> folder so the service disappears from the Dashboard
+        let kind_dir = self.paths.bin_kind(kind);
+        if std::fs::read_dir(&kind_dir).map(|mut r| r.next().is_none()).unwrap_or(false) {
+            let _ = std::fs::remove_dir(&kind_dir);
+        }
+        self.write_shims()?;
+        crate::info!("Uninstalled {}", p.display());
+        Ok(())
+    }
+
+    /// Installed version folders that came from a catalog entry.
+    pub fn installed_for_entry(&self, entry: &Entry) -> Vec<String> {
+        self.installed(&entry.kind)
+            .into_iter()
+            .filter(|d| {
+                let dir = self.paths.bin_kind(&entry.kind).join(d);
+                match read_marker(&dir) {
+                    Some(id) if id == entry.id => true,
+                    // from another catalog entry
+                    Some(id) if id != *d => false,
+                    // Quick add (marker id = folder name) or no marker: match by version series
+                    _ => {
+                        // installed before markers existed: php-8.4 <-> php-8.4.15, postgresql-17 <-> postgresql-17.6
+                        let series = entry.id.strip_prefix(&format!("{}-", entry.kind)).unwrap_or("");
+                        let version = d.strip_prefix(&format!("{}-", entry.kind)).unwrap_or(d);
+                        if !series.is_empty() && series.chars().next().unwrap().is_ascii_digit() {
+                            version == series || version.starts_with(&format!("{series}."))
+                        } else {
+                            entry.id == entry.kind
+                        }
+                    }
+                }
+            })
+            .collect()
     }
 
     // ------------- Package install -------------
@@ -179,20 +259,30 @@ impl Core {
         let dir_name = format!("{}-{}", entry.kind, r.version);
         let target = self.paths.bin_kind(&entry.kind).join(&dir_name);
         if target.exists() {
+            self.ensure_not_running(&entry.kind, &dir_name)?;
             crate::info!("{dir_name} already exists - reinstalling");
             std::fs::remove_dir_all(&target)?;
         }
-        let fname = r.url.rsplit('/').next().unwrap_or("download.bin").to_string();
+        let fname = r.url.rsplit('/').next().unwrap_or("download.bin").split('?').next().unwrap_or("download.bin").to_string();
         let tmp = self.paths.tmp().join(&fname);
         crate::download::download(&r.url, &tmp, r.sha256.as_deref(), progress)?;
         std::fs::create_dir_all(&target)?;
-        match &entry.single_file {
-            Some(f) => {
-                std::fs::copy(&tmp, target.join(f))?;
-            }
-            None => crate::download::extract_zip(&tmp, &target)?,
-        }
+        let placed = match &entry.single_file {
+            Some(f) => std::fs::copy(&tmp, target.join(f)).map(|_| ()).map_err(anyhow::Error::from),
+            None => crate::download::extract_zip(&tmp, &target),
+        };
         let _ = std::fs::remove_file(&tmp);
+        if let Err(e) = placed {
+            let _ = std::fs::remove_dir_all(&target); // no half-installed folders
+            return Err(e);
+        }
+        write_marker(&target, &entry.id, &r.url);
+        // PHP needs a CA bundle for HTTPS (composer, curl) - fetch it along with PHP
+        if matches!(entry.kind.as_str(), "php" | "frankenphp") && self.installed("cacert").is_empty() && entry.id != "cacert" {
+            if let Err(e) = self.install("cacert", &|_, _| {}) {
+                crate::warn!("Could not install the CA bundle: {e:#}");
+            }
+        }
         self.post_install(&entry.kind, &target)?;
         if !self.cfg().selected.contains_key(&entry.kind) {
             self.update_cfg(|c| {
@@ -255,6 +345,7 @@ impl Core {
         if is_url {
             let _ = std::fs::remove_file(&local);
         }
+        write_marker(&target, &dir_name, src);
         self.post_install(&kind, &target)?;
         if !self.cfg().selected.contains_key(&kind) {
             self.update_cfg(|c| {
@@ -283,7 +374,10 @@ impl Core {
     fn post_install(&self, kind: &str, dir: &std::path::Path) -> Result<()> {
         match kind {
             "php" | "frankenphp" => {
-                crate::phpini::ensure_ini(dir, &self.ini_context())?;
+                let home = find_file(dir, &exe(kind), 3)
+                    .and_then(|p| p.parent().map(|x| x.to_path_buf()))
+                    .unwrap_or_else(|| dir.to_path_buf());
+                crate::phpini::ensure_ini(&home, &self.ini_context())?;
             }
             "composer" => {
                 // composer.bat next to composer.phar
@@ -292,6 +386,24 @@ impl Core {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Folder that holds a program's files, found from its executable (robust against zips
+    /// with an extra top folder): php -> dir of php.exe, apache -> parent of bin\httpd.exe.
+    pub fn home_of(&self, kind: &str) -> Option<PathBuf> {
+        let (name, up) = match kind {
+            "php" => ("php", 0),
+            "frankenphp" => ("frankenphp", 0),
+            "nginx" => ("nginx", 0),
+            "apache" => ("httpd", 1),
+            _ => return self.current_dir(kind),
+        };
+        let exe = self.find_exe(kind, name)?;
+        let mut d = exe.parent()?.to_path_buf();
+        for _ in 0..up {
+            d = d.parent()?.to_path_buf();
+        }
+        Some(d)
     }
 
     pub fn ini_context(&self) -> crate::phpini::IniContext {
@@ -436,11 +548,13 @@ impl Core {
                 }
             }
         }
-        let db = self.cfg().database.kind().unwrap_or("mariadb");
-        for t in ["mysql", "mysqldump", "mariadb", "mariadb-dump"] {
-            shim(t, self.find_exe(db, t), false)?;
+        // mysql client: MariaDB's if installed (it talks to MySQL too), else MySQL's
+        for t in ["mysql", "mysqldump", "mysqladmin", "mariadb", "mariadb-dump"] {
+            shim(t, self.find_exe("mariadb", t).or_else(|| self.find_exe("mysql", t)), false)?;
         }
-        shim("psql", self.find_exe("postgresql", "psql"), false)?;
+        for t in ["psql", "pg_dump", "pg_restore", "createdb", "dropdb"] {
+            shim(t, self.find_exe("postgresql", t), false)?;
+        }
         shim("redis-cli", self.find_exe("redis", "redis-cli"), false)?;
         shim("git", self.find_exe("git", "git"), false)?;
         shim("go", self.find_exe("go", "go"), false)?;

@@ -186,9 +186,14 @@ pub fn trust_ca(cert: &Path) -> Result<()> {
 }
 
 /// Check whether a port is free
+/// Check that nothing listens on a port. Only touches 127.0.0.1 (binding 0.0.0.0 would make
+/// Windows Firewall pop up a dialog for rustagon.exe).
 pub fn port_free(port: u16) -> bool {
-    std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
-        && std::net::TcpListener::bind(("0.0.0.0", port)).is_ok()
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(150)).is_ok() {
+        return false; // something answers
+    }
+    std::net::TcpListener::bind(addr).is_ok()
 }
 
 // ------------------------- Job Object (Windows) -------------------------

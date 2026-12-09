@@ -11,10 +11,13 @@ use std::time::{Duration, Instant};
 pub struct ServiceSpec {
     /// Process id: "web", "php-cgi-0", "mysql", ...
     pub id: String,
-    /// GUI group: "web", "database", "postgres", "redis", "mailpit"
+    /// GUI group: "web", "mariadb", "mysql", "postgres", "redis", "mailpit", "apps", "procs"
     pub group: String,
     pub exe: PathBuf,
     pub args: Vec<String>,
+    /// Windows only: command line passed verbatim (cmd.exe /C needs this; Rust's
+    /// argument quoting would turn inner quotes into \" which cmd.exe does not understand)
+    pub raw_args: Option<String>,
     pub cwd: Option<PathBuf>,
     pub env: Vec<(String, String)>,
     pub port: Option<u16>,
@@ -37,6 +40,8 @@ struct Running {
 pub struct Supervisor {
     inner: Arc<Mutex<BTreeMap<String, Running>>>,
     logs_dir: Arc<Mutex<Option<PathBuf>>>,
+    /// group -> why it stopped unexpectedly (shown on the Dashboard until the next start)
+    crashed: Arc<Mutex<BTreeMap<String, String>>>,
 }
 
 impl Supervisor {
@@ -61,6 +66,11 @@ impl Supervisor {
         let err = out.try_clone()?;
         let mut cmd = Command::new(&spec.exe);
         cmd.args(&spec.args).stdin(Stdio::null()).stdout(out).stderr(err);
+        #[cfg(windows)]
+        if let Some(raw) = &spec.raw_args {
+            use std::os::windows::process::CommandExt;
+            cmd.raw_arg(raw);
+        }
         if let Some(c) = &spec.cwd {
             cmd.current_dir(c);
         }
@@ -103,6 +113,7 @@ impl Supervisor {
             }
         }
         let r = self.launch(&spec)?;
+        self.crashed.lock().unwrap().remove(&spec.group);
         crate::info!("started {} (pid {})", spec.id, r.child.id());
         self.inner.lock().unwrap().insert(spec.id.clone(), r);
         Ok(())
@@ -203,12 +214,46 @@ impl Supervisor {
                 }
             } else {
                 let lived = r.started.elapsed().as_secs();
-                crate::error!(
-                    "{id} stopped (exit {:?}) after {lived}s - see logs/{id}.log",
-                    code
-                );
+                let msg = format!("{id} stopped (exit {:?}) after {lived}s - see logs/{id}.log", code);
+                crate::error!("{msg}");
+                let tail = self.log_tail(&id, 6);
+                self.crashed.lock().unwrap().insert(r.spec.group.clone(), format!("{msg}\n{tail}"));
             }
         }
+    }
+
+    /// Last lines of logs/<id>.log
+    pub fn log_tail(&self, id: &str, lines: usize) -> String {
+        let Some(dir) = self.logs_dir.lock().unwrap().clone() else { return String::new() };
+        let text = std::fs::read_to_string(dir.join(format!("{id}.log"))).unwrap_or_default();
+        let all: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        all[all.len().saturating_sub(lines)..].join("\n")
+    }
+
+    /// Whether this supervisor started (and still tracks) a process of the group.
+    pub fn knows(&self, group: &str) -> bool {
+        self.inner.lock().unwrap().values().any(|r| r.spec.group == group)
+    }
+
+    pub fn crash_of(&self, group: &str) -> Option<String> {
+        self.crashed.lock().unwrap().get(group).cloned()
+    }
+
+    pub fn clear_crash(&self, group: &str) {
+        self.crashed.lock().unwrap().remove(group);
+    }
+
+    /// Ids of a group's processes that are not running any more.
+    pub fn dead_in_group(&self, group: &str) -> Vec<String> {
+        let ids: Vec<String> = self
+            .inner
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|r| r.spec.group == group && !r.spec.restart)
+            .map(|r| r.spec.id.clone())
+            .collect();
+        ids.into_iter().filter(|id| !self.is_running(id)).collect()
     }
 
     pub fn running_ids(&self) -> Vec<String> {

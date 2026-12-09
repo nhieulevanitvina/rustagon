@@ -165,6 +165,8 @@ pub fn detect_sites(www: &Path, tld: &str, app_port_start: u16) -> Vec<Site> {
 }
 
 pub struct GenCtx {
+    /// false = listen on 127.0.0.1 only (no Windows Firewall prompts, not reachable from LAN)
+    pub lan: bool,
     pub http_port: u16,
     pub https_port: u16,
     /// (cert, key) when SSL is enabled
@@ -176,6 +178,13 @@ pub struct GenCtx {
     pub etc_dir: PathBuf,
     pub logs_dir: PathBuf,
     pub tmp_dir: PathBuf,
+}
+
+impl GenCtx {
+    /// "127.0.0.1:" or "" (all interfaces)
+    pub fn bind_prefix(&self) -> &'static str {
+        if self.lan { "" } else { "127.0.0.1:" }
+    }
 }
 
 // ----------------------------- Nginx -----------------------------
@@ -239,10 +248,10 @@ http {{
 
 /// Reverse-proxy server block for app sites (Go etc.), with WebSocket support.
 pub fn nginx_proxy_site(domain_line: &str, port: u16, c: &GenCtx) -> String {
-    let mut listen = format!("    listen {};\n", c.http_port);
+    let mut listen = format!("    listen {}{};\n", c.bind_prefix(), c.http_port);
     let mut ssl = String::new();
     if let Some((cert, key)) = &c.ssl {
-        listen.push_str(&format!("    listen {} ssl;\n", c.https_port));
+        listen.push_str(&format!("    listen {}{} ssl;\n", c.bind_prefix(), c.https_port));
         ssl = format!("    ssl_certificate     \"{}\";\n    ssl_certificate_key \"{}\";\n", fwd(cert), fwd(key));
     }
     format!(
@@ -268,10 +277,10 @@ pub fn nginx_proxy_site(domain_line: &str, port: u16, c: &GenCtx) -> String {
 
 pub fn nginx_site(domain_line: &str, root: &Path, c: &GenCtx, default_server: bool) -> String {
     let ds = if default_server { " default_server" } else { "" };
-    let mut listen = format!("    listen {}{ds};\n", c.http_port);
+    let mut listen = format!("    listen {}{}{ds};\n", c.bind_prefix(), c.http_port);
     let mut ssl = String::new();
     if let Some((cert, key)) = &c.ssl {
-        listen.push_str(&format!("    listen {} ssl{ds};\n", c.https_port));
+        listen.push_str(&format!("    listen {}{} ssl{ds};\n", c.bind_prefix(), c.https_port));
         ssl = format!(
             "    ssl_certificate     \"{}\";\n    ssl_certificate_key \"{}\";\n",
             fwd(cert),
@@ -348,7 +357,7 @@ pub fn apache_main(c: &GenCtx) -> String {
     let members: String =
         c.php_ports.iter().map(|p| format!("    BalancerMember \"fcgi://127.0.0.1:{p}\"\n")).collect();
     let https = if c.ssl.is_some() {
-        format!("Listen {}\nSSLSessionCache \"shmcb:{}/ssl_scache(512000)\"\nSSLProtocol all -SSLv3 -TLSv1 -TLSv1.1\n", c.https_port, fwd(&c.tmp_dir))
+        format!("Listen {}{}\nSSLSessionCache \"shmcb:{}/ssl_scache(512000)\"\nSSLProtocol all -SSLv3 -TLSv1 -TLSv1.1\n", c.bind_prefix(), c.https_port, fwd(&c.tmp_dir))
     } else {
         String::new()
     };
@@ -357,7 +366,7 @@ pub fn apache_main(c: &GenCtx) -> String {
 # Your settings: etc/apache/httpd.conf   Your vhosts: etc/apache/sites/*.conf
 Define SRVROOT "{srv}"
 ServerRoot "{srv}"
-Listen {http}
+Listen {bind}{http}
 {https}
 {mods}
 ServerName localhost
@@ -384,6 +393,7 @@ IncludeOptional "{etc}/apache/rustagon/sites/*.conf"
 IncludeOptional "{etc}/apache/sites/*.conf"
 "#,
         srv = fwd(&c.server_dir),
+        bind = c.bind_prefix(),
         http = c.http_port,
         tmp = fwd(&c.tmp_dir),
         logs = fwd(&c.logs_dir),
@@ -441,7 +451,7 @@ pub fn caddyfile(sites: &[Site], c: &GenCtx) -> String {
 # Your global options: etc/frankenphp/global.caddy   Your sites: etc/frankenphp/sites/*.caddy
 {{
 	admin 127.0.0.1:2019
-	http_port {http}
+{bind}	http_port {http}
 	https_port {https}
 	auto_https off
 	storage file_system "{data}"
@@ -449,6 +459,7 @@ pub fn caddyfile(sites: &[Site], c: &GenCtx) -> String {
 }}
 
 "#,
+        bind = if c.lan { "" } else { "\tdefault_bind 127.0.0.1\n" },
         http = c.http_port,
         https = c.https_port,
         data = fwd(&c.tmp_dir.join("caddy")),
@@ -581,7 +592,9 @@ pub fn hosts_with_block(current: &str, domains: &[String]) -> String {
         out.push_str(BEGIN);
         out.push_str("\r\n");
         for d in domains {
-            out.push_str(&format!("127.0.0.1 {d}\r\n::1 {d}\r\n"));
+            // IPv4 only: the servers listen on 127.0.0.1, a ::1 entry would make browsers
+            // try IPv6 first and wait for it to fail
+            out.push_str(&format!("127.0.0.1 {d}\r\n"));
         }
         out.push_str(END);
         out.push_str("\r\n");
@@ -682,8 +695,9 @@ pub fn gen_ctx(core: &Core) -> Result<GenCtx> {
     } else {
         None
     };
-    let server_dir = core.current_dir(cfg.web_server.kind()).unwrap_or_else(|| p.bin_kind(cfg.web_server.kind()));
+    let server_dir = core.home_of(cfg.web_server.kind()).unwrap_or_else(|| p.bin_kind(cfg.web_server.kind()));
     Ok(GenCtx {
+        lan: cfg.listen_lan,
         http_port: cfg.http_port,
         https_port: cfg.https_port,
         ssl,
@@ -774,7 +788,7 @@ pub fn sync(core: &Core, touch_hosts: bool) -> Result<Vec<Site>> {
     // keep php.ini paths pointing at the current location
     let ini_ctx = core.ini_context();
     for kind in ["php", "frankenphp"] {
-        if let Some(d) = core.current_dir(kind) {
+        if let Some(d) = core.home_of(kind) {
             if let Err(e) = crate::phpini::ensure_ini(&d, &ini_ctx) {
                 crate::warn!("php.ini ({kind}): {e}");
             }
@@ -782,7 +796,11 @@ pub fn sync(core: &Core, touch_hosts: bool) -> Result<Vec<Site>> {
     }
     core.write_shims()?;
     if touch_hosts {
-        apply_hosts(&domains)?;
+        // Not fatal: if the UAC prompt is cancelled the servers still start (sites resolve once
+        // the hosts file is updated - click Reload to retry)
+        if let Err(e) = apply_hosts(&domains) {
+            crate::warn!("hosts file not updated: {e:#}");
+        }
     }
     Ok(sites)
 }
@@ -830,6 +848,7 @@ mod tests {
 
     fn ctx(ssl: bool) -> GenCtx {
         GenCtx {
+            lan: true,
             http_port: 80,
             https_port: 443,
             ssl: ssl.then(|| (PathBuf::from("C:/r/etc/ssl/a.crt"), PathBuf::from("C:/r/etc/ssl/a.key"))),
@@ -929,6 +948,7 @@ mod tests {
     #[test]
     fn hosts_block() {
         let base = "127.0.0.1 localhost\r\n";
+        assert!(!hosts_with_block(base, &["x.test".into()]).contains("::1"));
         let a = hosts_with_block(base, &["blog.test".into()]);
         assert!(a.contains("127.0.0.1 blog.test"));
         let b = hosts_with_block(&a, &["erp.test".into()]);

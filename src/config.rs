@@ -33,44 +33,30 @@ impl WebServer {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum Database {
-    #[default]
-    MariaDB,
-    MySQL,
-    None,
-}
-
-impl Database {
-    pub fn kind(self) -> Option<&'static str> {
-        match self {
-            Database::MariaDB => Some("mariadb"),
-            Database::MySQL => Some("mysql"),
-            Database::None => None,
-        }
-    }
-    pub fn label(self) -> &'static str {
-        match self {
-            Database::MariaDB => "MariaDB",
-            Database::MySQL => "MySQL",
-            Database::None => "(none)",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// Which web server serves the sites (any installed one)
     pub web_server: WebServer,
-    pub database: Database,
+    /// "Auto" checkboxes on the Dashboard = included in Start All
+    pub web: bool,
+    pub mariadb: bool,
+    pub mariadb_port: u16,
+    pub mysql: bool,
+    pub mysql_port: u16,
+    /// Pre-0.4 key ("mariadb" / "mysql" / "none"); migrated on load
+    #[serde(skip_serializing)]
+    pub database: Option<String>,
     /// TLD for auto virtual hosts: blog -> blog.test
     pub tld: String,
     pub auto_vhosts: bool,
     pub ssl: bool,
+    /// Listen on all network interfaces (LAN / phone testing). Off = 127.0.0.1 only,
+    /// which also avoids Windows Firewall prompts.
+    pub listen_lan: bool,
     pub http_port: u16,
     pub https_port: u16,
-    pub mysql_port: u16,
+    /// root password used for MariaDB and MySQL (set at first initialization)
     pub mysql_root_password: String,
     pub php_cgi_port: u16,
     /// php-cgi on Windows handles one request at a time -> run several workers.
@@ -99,7 +85,7 @@ pub struct Config {
     /// Extra environment variables for every service, app, process and the Terminal
     pub env: BTreeMap<String, String>,
     /// Extra command-line arguments per service:
-    /// keys = web, php-cgi, database, postgres, redis, mailpit
+    /// keys = web, php-cgi, mariadb, mysql, postgres, redis, mailpit
     pub extra_args: BTreeMap<String, Vec<String>>,
     /// Background processes (like Laragon's Procfile): queue workers, vite, schedulers...
     #[serde(rename = "process")]
@@ -126,19 +112,24 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             web_server: WebServer::Nginx,
-            database: Database::MariaDB,
+            web: true,
+            mariadb: true,
+            mariadb_port: 3306,
+            mysql: true,
+            database: None,
             tld: "test".into(),
             auto_vhosts: true,
             ssl: true,
+            listen_lan: false,
             http_port: 80,
             https_port: 443,
-            mysql_port: 3306,
+            mysql_port: 3307,
             mysql_root_password: String::new(),
             php_cgi_port: 9100,
             php_cgi_workers: 4,
-            postgres: false,
+            postgres: true,
             postgres_port: 5432,
-            redis: false,
+            redis: true,
             redis_port: 6379,
             mailpit: true,
             mailpit_smtp_port: 1025,
@@ -166,7 +157,21 @@ impl Config {
             return Ok(c);
         }
         let text = std::fs::read_to_string(path)?;
-        Ok(toml::from_str(&text)?)
+        let mut c: Config = toml::from_str(&text)?;
+        // 0.1-0.3: one `database` choice + one `mysql_port` shared by MariaDB/MySQL.
+        // Now both can run side by side, each with its own port.
+        if let Some(old) = c.database.take() {
+            let shared = c.mysql_port;
+            match old.as_str() {
+                "mysql" => c.mariadb_port = if shared == 3306 { 3307 } else { 3306 },
+                _ => {
+                    c.mariadb_port = shared;
+                    c.mysql_port = if shared == 3307 { 3308 } else { 3307 };
+                }
+            }
+            c.save(path)?;
+        }
+        Ok(c)
     }
 
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
@@ -197,5 +202,21 @@ mod tests {
         let s = toml::to_string_pretty(&c).unwrap();
         let back: Config = toml::from_str(&s).unwrap();
         assert_eq!(back.web_server, WebServer::FrankenPHP);
+        assert!(!s.contains("database"));
+    }
+
+    #[test]
+    fn legacy_database_migrates() {
+        let dir = std::env::temp_dir().join(format!("rgn-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("rustagon.toml");
+        std::fs::write(&p, "database = \"mariadb\"\nmysql_port = 3306\n").unwrap();
+        let c = Config::load(&p).unwrap();
+        assert_eq!((c.mariadb_port, c.mysql_port), (3306, 3307));
+        assert!(!std::fs::read_to_string(&p).unwrap().contains("database ="));
+        std::fs::write(&p, "database = \"mysql\"\nmysql_port = 3306\n").unwrap();
+        let c = Config::load(&p).unwrap();
+        assert_eq!((c.mariadb_port, c.mysql_port), (3307, 3306));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

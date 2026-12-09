@@ -25,8 +25,11 @@ ShowInstDetails show
 !define MUI_UNICON "..\assets\rustagon.ico"
 !define MUI_ABORTWARNING
 !define MUI_COMPONENTSPAGE_SMALLDESC
-!define MUI_FINISHPAGE_RUN "$INSTDIR\rustagon.exe"
+!define MUI_FINISHPAGE_RUN
 !define MUI_FINISHPAGE_RUN_TEXT "Launch Rustagon"
+; the installer runs as admin - start Rustagon as the normal user (through Explorer),
+; otherwise PostgreSQL refuses to run and files get admin-only rights
+!define MUI_FINISHPAGE_RUN_FUNCTION LaunchAsUser
 
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_COMPONENTS
@@ -123,7 +126,7 @@ SectionEnd
   ${EndIf}
 !macroend
 
-Section "Starter pack: PHP 8.4, Nginx, MariaDB 11.4, Composer, Adminer, Mailpit" SecStarter
+Section /o "Starter pack: PHP 8.4, Nginx, MariaDB 11.4, Composer, Adminer, Mailpit" SecStarter
   SetOutPath "$INSTDIR"
   DetailPrint "Downloading the starter pack from official sources (needs Internet)..."
   !insertmacro InstallPkg "cacert" 1
@@ -135,7 +138,7 @@ Section "Starter pack: PHP 8.4, Nginx, MariaDB 11.4, Composer, Adminer, Mailpit"
   !insertmacro InstallPkg "mailpit" 7
 SectionEnd
 
-Section "Go (latest stable)" SecGo
+Section /o "Go (latest stable)" SecGo
   SetOutPath "$INSTDIR"
   DetailPrint "Downloading Go from go.dev (about 80 MB)..."
   nsExec::ExecToLog '"$INSTDIR\rgn.exe" install go'
@@ -145,7 +148,7 @@ Section "Go (latest stable)" SecGo
   ${EndIf}
 SectionEnd
 
-Section "Add php, composer, go, node, mysql... to PATH" SecPath
+Section /o "Add php, composer, go, node, mysql... to PATH" SecPath
   DetailPrint "Adding $INSTDIR\bin\shims to PATH..."
   nsExec::ExecToLog '"$INSTDIR\rgn.exe" path-add'
   Pop $0
@@ -162,12 +165,16 @@ SectionEnd
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
   !insertmacro MUI_DESCRIPTION_TEXT ${SecCore} "Rustagon app (GUI + rgn command line)."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecVC} "Runtime required by PHP and Apache on Windows. Skipped automatically if already installed."
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecStarter} "Download the latest components from official sources so Rustagon is ready to use (about 150 MB)."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecStarter} "Optional: download a ready-made set. Leave it off to pick exactly what you want later in the Packages tab."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecGo} "Go toolchain. Folders in www with a go.mod run as Go apps behind https://<name>.test."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecPath} "Add bin\shims to your PATH so php/composer/go/node work in any terminal."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecDesktop} "Create a Rustagon shortcut on the Desktop."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecAutostart} "Start Rustagon (minimized to the tray) when you sign in."
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
+
+Function LaunchAsUser
+  Exec '"$WINDIR\explorer.exe" "$INSTDIR\rustagon.exe"'
+FunctionEnd
 
 Function .onInit
   ; Close a running Rustagon before overwriting it

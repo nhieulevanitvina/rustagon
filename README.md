@@ -37,17 +37,35 @@ A local PHP development environment for **Windows**, written in **Rust**: a Lara
 
 ## Install
 
-**Installer:** run `Rustagon-Setup-x.y.z.exe`. It will:
-1. Install into `C:\Rustagon`
-2. Install the Microsoft Visual C++ Runtime if it is missing (PHP and Apache need it)
-3. Download PHP 8.4, Nginx, MariaDB 11.4, Composer, Adminer, Mailpit and a CA bundle
-4. Add `C:\Rustagon\bin\shims` to your PATH
+**Installer:** run `Rustagon-Setup-x.y.z.exe`. It installs Rustagon into `C:\Rustagon` (change it to e.g.
+`D:\Rustagon`) and the Microsoft Visual C++ Runtime if missing (PHP and Apache need it). Nothing else is
+installed by default: the starter pack, Go and *Add to PATH* are optional ticks.
 
-**Portable:** unzip anywhere, run `rustagon.exe`, then click **"Download starter pack"**. Make sure the VC++ Runtime is installed: https://aka.ms/vc14/vc_redist.x64.exe
+**Portable:** unzip anywhere and run `rustagon.exe`. Make sure the VC++ Runtime is installed:
+https://aka.ms/vc14/vc_redist.x64.exe
 
-First time you use HTTPS: open **Settings > Trust Root CA in Windows** and click *Yes*. Chrome and Edge then trust `https://*.test`. Firefox does too when `security.enterprise_roots.enabled` is on.
+**Everything is portable.** Every package (PHP, Nginx, Apache, FrankenPHP, MariaDB, MySQL, PostgreSQL, Redis,
+Mailpit, Node, Go...) is an official zip extracted into `bin\<kind>\<kind>-<version>`. No Windows services,
+no MSI installers, no registry entries; data lives in `data\`. Uninstalling a version just deletes its folder.
+
+First time you use HTTPS: open **Settings > Trust Root CA in Windows** and click *Yes*. Chrome and Edge then
+trust `https://*.test`. Firefox does too when `security.enterprise_roots.enabled` is on.
 
 Stop Laragon/XAMPP before you Start, or ports 80/443/3306 will be busy.
+
+## How it works: you decide what runs
+
+1. **Packages tab:** install exactly what you want: a web server (Nginx, Apache or FrankenPHP), one or more PHP
+   versions, MariaDB and/or MySQL and/or PostgreSQL, Redis, Mailpit... Installed versions are listed at the top
+   with **Use** (make active) and **Uninstall** (refused while the service is running).
+2. **Dashboard:** every installed service gets a row with its version picker, port, Start/Stop/Restart and a
+   gear menu with its config files and logs.
+   - the web row has a picker for the server type (only installed ones) and a PHP row under it
+   - **Auto** = started by *Start All*; untick what you only start by hand
+   - MariaDB (3306), MySQL (3307) and PostgreSQL (5432) can all run at the same time
+   - a red dot means the service stopped unexpectedly; hover it for the last log lines
+3. Services listen on **127.0.0.1 only** (no Windows Firewall prompts). Tick *Settings > Listen on LAN* to reach
+   your sites from a phone or another PC.
 
 ## Versions & Quick add
 
@@ -84,7 +102,7 @@ Rustagon only regenerates files under `etc\<server>\rustagon\` (read-only for yo
 | Apache | `etc\apache\httpd.conf` (global settings, extra modules), `etc\apache\sites\*.conf` |
 | FrankenPHP | `etc\frankenphp\global.caddy` (global options), `etc\frankenphp\sites\*.caddy` |
 | PHP | `bin\php\<version>\php.ini` (only machine paths are refreshed; add `; rustagon:manual` to stop even that) |
-| MariaDB / MySQL | `etc\mariadb\my.ini` / `etc\mysql\my.ini` (port/datadir/basedir come from Rustagon) |
+| MariaDB / MySQL | `etc\mariadb\my.ini` / `etc\mysql\my.ini` (port/datadir/basedir come from Rustagon; data in `data\mariadb`, `data\mysql`) |
 | PostgreSQL | `data\postgresql-<major>\postgresql.conf`, `pg_hba.conf` |
 | Redis | `etc\redis\redis.conf` (port/dir come from Rustagon) |
 | Go / app sites | `www\<site>\.rustagon.toml` |
@@ -99,7 +117,7 @@ APP_ENV = "local"
 [extra_args]                  # extra command-line arguments per service
 redis   = ["--maxmemory", "512mb"]
 mailpit = ["--max", "5000"]
-# keys: web, php-cgi, database, postgres, redis, mailpit
+# keys: web, php-cgi, mariadb, mysql, postgres, redis, mailpit
 
 [[process]]                   # background processes, shown as "Processes" on the Dashboard
 name = "queue"
@@ -182,18 +200,24 @@ Push the repo to GitHub. `.github/workflows/build.yml` builds on `windows-latest
 ```text
 rgn list                        # catalog + installed versions
 rgn install php-8.3 frankenphp go redis nodejs-lts heidisql git
-rgn use php php-8.3.29          # select a version
-rgn up                          # run all services in the foreground (Ctrl+C stops)
-rgn up web database             # only some groups
-rgn new filament erp            # Quick App from the command line
+rgn add postgresql 19.0 <url-or-zip-or-folder> --save   # Quick add
+rgn remove php php-8.3.29       # uninstall a version
+rgn use php php-8.3.29          # select the active version
+rgn web nginx|apache|frankenphp # choose the web server
+rgn auto mysql on|off           # include a service in Start All
+rgn up                          # Start All in the foreground (Ctrl+C stops everything)
+rgn up web mariadb postgres     # only some services
+rgn db mariadb shop             # create a database (also: mysql, postgres)
+rgn new filament erp --db postgres   # Quick App (db: auto, mariadb, mysql, postgres, none)
 rgn new go hello                # Go app -> https://hello.test
-rgn ext on redis                # enable an extension
-rgn status | rgn sync | rgn trust-ca | rgn path-add
+rgn ext on redis                # enable a PHP extension
+rgn status | rgn sync | rgn config web | rgn eject <site> | rgn trust-ca | rgn path-add
 ```
 
 ## FrankenPHP
 
-FrankenPHP runs natively on Windows since v1.12 and ships its own PHP, so no php-cgi is needed. Rustagon writes `etc\frankenphp\Caddyfile` with `php_server` for each site; its `php.ini` lives in the FrankenPHP folder (open it from the PHP tab).
+FrankenPHP runs natively on Windows since v1.12 and ships its own PHP (the release zip
+`frankenphp-windows-x86_64.zip`), so no php-cgi is needed and the PHP row disappears when it is the web server. Rustagon writes `etc\frankenphp\Caddyfile` with `php_server` for each site; its `php.ini` lives in the FrankenPHP folder (open it from the PHP tab).
 
 For **worker mode** (Laravel Octane, Symfony Runtime) add your own site in `etc\frankenphp\custom\octane.caddy`:
 ```caddy

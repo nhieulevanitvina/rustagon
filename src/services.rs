@@ -1,7 +1,11 @@
-//! Service definitions (Web, PHP, Database, PostgreSQL, Redis, Mailpit) and
-//! how to start/stop them.
+//! Service definitions (web server + PHP, MariaDB, MySQL, PostgreSQL, Redis, Mailpit,
+//! Go apps, background processes) and how to start/stop them.
+//!
+//! A service shows up on the Dashboard as soon as one version of it is installed in
+//! Packages. Its "Auto" checkbox decides whether Start All starts it. MariaDB, MySQL and
+//! PostgreSQL can run side by side (each has its own port).
 
-use crate::config::{Database, WebServer};
+use crate::config::WebServer;
 use crate::core::Core;
 use crate::paths::{exe, fwd};
 use crate::supervisor::ServiceSpec;
@@ -9,7 +13,12 @@ use anyhow::{Context, Result, bail};
 use std::path::Path;
 use std::process::Command;
 
-pub const GROUPS: &[&str] = &["web", "apps", "procs", "database", "postgres", "redis", "mailpit"];
+pub const GROUPS: &[&str] = &["web", "mariadb", "mysql", "postgres", "redis", "mailpit", "apps", "procs"];
+
+/// Web servers that are installed (in display order).
+pub fn installed_web_servers(core: &Core) -> Vec<WebServer> {
+    WebServer::ALL.into_iter().filter(|w| !core.installed(w.kind()).is_empty()).collect()
+}
 
 fn app_sites(core: &Core) -> Vec<crate::vhost::Site> {
     crate::vhost::site_list(core).into_iter().filter(|s| s.app.is_some()).collect()
@@ -19,42 +28,73 @@ pub fn group_label(core: &Core, g: &str) -> String {
     let c = core.cfg();
     match g {
         "web" => c.web_server.label().to_string(),
-        "database" => c.database.label().to_string(),
+        "mariadb" => "MariaDB".into(),
+        "mysql" => "MySQL".into(),
         "postgres" => "PostgreSQL".into(),
         "redis" => "Redis".into(),
         "mailpit" => "Mailpit".into(),
-        "apps" => format!("Apps (Go) x{}", app_sites(core).len()),
-        "procs" => format!("Processes x{}", c.processes.iter().filter(|p| p.autostart).count()),
+        "apps" => format!("Go apps ({})", app_sites(core).len()),
+        "procs" => format!("Processes ({})", c.processes.len()),
         _ => g.into(),
     }
 }
 
+/// Package kind (folder under bin/) behind a group.
 pub fn group_kind(core: &Core, g: &str) -> Option<&'static str> {
-    let c = core.cfg();
     match g {
-        "web" => Some(c.web_server.kind()),
-        "database" => c.database.kind(),
+        "web" => Some(core.cfg().web_server.kind()),
+        "mariadb" => Some("mariadb"),
+        "mysql" => Some("mysql"),
         "postgres" => Some("postgresql"),
         "redis" => Some("redis"),
         "mailpit" => Some("mailpit"),
         "apps" => Some("go"),
-        "procs" => None,
         _ => None,
     }
 }
 
-pub fn group_enabled(core: &Core, g: &str) -> bool {
+/// Shown on the Dashboard: something to run is installed / defined.
+pub fn group_available(core: &Core, g: &str) -> bool {
+    match g {
+        "web" => !installed_web_servers(core).is_empty(),
+        "apps" => core.cfg().auto_vhosts && !app_sites(core).is_empty(),
+        "procs" => !core.cfg().processes.is_empty(),
+        _ => group_kind(core, g).map(|k| !core.installed(k).is_empty()).unwrap_or(false),
+    }
+}
+
+/// "Auto" checkbox: included in Start All.
+pub fn group_autostart(core: &Core, g: &str) -> bool {
     let c = core.cfg();
     match g {
-        "web" => true,
-        "database" => c.database != Database::None,
+        "web" => c.web,
+        "mariadb" => c.mariadb,
+        "mysql" => c.mysql,
         "postgres" => c.postgres,
         "redis" => c.redis,
         "mailpit" => c.mailpit,
-        "apps" => c.auto_vhosts && !app_sites(core).is_empty(),
+        "apps" => true,
         "procs" => c.processes.iter().any(|p| p.autostart),
         _ => false,
     }
+}
+
+pub fn set_group_autostart(core: &Core, g: &str, on: bool) -> Result<()> {
+    core.update_cfg(|c| match g {
+        "web" => c.web = on,
+        "mariadb" => c.mariadb = on,
+        "mysql" => c.mysql = on,
+        "postgres" => c.postgres = on,
+        "redis" => c.redis = on,
+        "mailpit" => c.mailpit = on,
+        "procs" => c.processes.iter_mut().for_each(|p| p.autostart = on),
+        _ => {}
+    })
+}
+
+/// Kept for callers that only need "available and auto".
+pub fn group_enabled(core: &Core, g: &str) -> bool {
+    group_available(core, g) && group_autostart(core, g)
 }
 
 pub fn group_ports(core: &Core, g: &str) -> String {
@@ -63,11 +103,12 @@ pub fn group_ports(core: &Core, g: &str) -> String {
         "web" => {
             if c.ssl { format!("{}, {}", c.http_port, c.https_port) } else { c.http_port.to_string() }
         }
-        "database" => c.mysql_port.to_string(),
+        "mariadb" => c.mariadb_port.to_string(),
+        "mysql" => c.mysql_port.to_string(),
         "postgres" => c.postgres_port.to_string(),
         "redis" => c.redis_port.to_string(),
         "mailpit" => format!("{} / {}", c.mailpit_smtp_port, c.mailpit_ui_port),
-        "procs" => c.processes.iter().filter(|p| p.autostart).map(|p| p.name.clone()).collect::<Vec<_>>().join(", "),
+        "procs" => c.processes.iter().map(|p| p.name.clone()).collect::<Vec<_>>().join(", "),
         "apps" => {
             let ports: Vec<String> = app_sites(core).iter().filter_map(|s| s.app.as_ref()).map(|a| a.port.to_string()).collect();
             let mut s = ports.iter().take(4).cloned().collect::<Vec<_>>().join(", ");
@@ -80,13 +121,24 @@ pub fn group_ports(core: &Core, g: &str) -> String {
     }
 }
 
-/// Run a command line through the system shell (so `go run .`, `air`, `npm run dev` work).
-fn shell_cmd(cmd: &str) -> (std::path::PathBuf, Vec<String>) {
+/// Port of a MariaDB/MySQL kind.
+pub fn mysql_like_port(core: &Core, kind: &str) -> u16 {
+    let c = core.cfg();
+    if kind == "mysql" { c.mysql_port } else { c.mariadb_port }
+}
+
+/// A spec that runs a command line through the system shell (so `go run .`, `air`,
+/// `npm run dev`, `php artisan queue:work --queue="a,b"` work as typed).
+fn shell_spec(id: &str, group: &str, cmd: &str) -> ServiceSpec {
     if cfg!(windows) {
         let comspec = std::env::var("ComSpec").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".into());
-        (comspec.into(), vec!["/D".into(), "/C".into(), cmd.to_string()])
+        let mut sp = spec(id, group, comspec.into());
+        sp.raw_args = Some(format!("/D /S /C \"{cmd}\""));
+        sp
     } else {
-        ("/bin/sh".into(), vec!["-c".into(), cmd.to_string()])
+        let mut sp = spec(id, group, "/bin/sh".into());
+        sp.args = vec!["-c".into(), cmd.to_string()];
+        sp
     }
 }
 
@@ -131,17 +183,16 @@ pub fn config_files(core: &Core, group: &str) -> Vec<(String, std::path::PathBuf
                 }
             }
             let php_kind = if c.web_server == WebServer::FrankenPHP { "frankenphp" } else { "php" };
-            if let Some(d) = core.current_dir(php_kind) {
+            if let Some(d) = core.home_of(php_kind) {
                 v.push(("php.ini".into(), d.join("php.ini")));
             }
             v.push(("web.log".into(), logs.join("web.log")));
         }
-        "database" => {
-            if let Some(kind) = c.database.kind() {
-                v.push(("my.ini (your settings)".into(), p.etc_of(kind).join("my.ini")));
-                v.push(("data folder".into(), p.data_of(kind)));
-                v.push((format!("{kind}-error.log"), logs.join(format!("{kind}-error.log"))));
-            }
+        "mariadb" | "mysql" => {
+            v.push(("my.ini (your settings)".into(), p.etc_of(group).join("my.ini")));
+            v.push(("data folder".into(), p.data_of(group)));
+            v.push((format!("{group}-error.log"), logs.join(format!("{group}-error.log"))));
+            v.push((format!("{group}.log"), logs.join(format!("{group}.log"))));
         }
         "postgres" => {
             let d = pg_data_dir(core);
@@ -178,6 +229,7 @@ fn spec(id: &str, group: &str, exe: std::path::PathBuf) -> ServiceSpec {
         group: group.into(),
         exe,
         args: vec![],
+        raw_args: None,
         cwd: None,
         env: vec![],
         port: None,
@@ -196,6 +248,15 @@ pub fn prepare(core: &Core, group: &str) -> Result<Vec<ServiceSpec>> {
     let p = &core.paths;
     match group {
         "web" => {
+            // The selected server is not installed but another one is -> use that one
+            let installed = installed_web_servers(core);
+            if !installed.contains(&c.web_server) {
+                if let Some(w) = installed.first().copied() {
+                    crate::info!("{} is not installed - using {}", c.web_server.label(), w.label());
+                    core.update_cfg(|x| x.web_server = w)?;
+                }
+            }
+            let c = core.cfg();
             crate::vhost::sync(core, true)?;
             let mut v = vec![];
             if c.web_server.needs_php_cgi() {
@@ -254,47 +315,57 @@ pub fn prepare(core: &Core, group: &str) -> Result<Vec<ServiceSpec>> {
             }
             Ok(v)
         }
-        "database" => match c.database {
-            Database::None => Ok(vec![]),
-            Database::MariaDB | Database::MySQL => {
-                let kind = c.database.kind().unwrap();
-                let base = core.require_dir(kind)?;
-                let server = ["mariadbd", "mysqld"]
-                    .iter()
-                    .find_map(|n| crate::paths::find_file(&base, &exe(n), 2))
-                    .with_context(|| format!("mysqld not found in {}", base.display()))?;
-                let data = p.data_of(kind);
-                let ini = p.etc_of(kind).join("my.ini");
-                crate::vhost::user_file(&ini, MY_INI)?;
-                // Machine paths/port are passed on the command line (they override my.ini),
-                // so my.ini only holds your tuning and survives moves/port changes.
-                let path_args = vec![
-                    format!("--basedir={}", s(&base)),
-                    format!("--datadir={}", s(&data)),
-                    format!("--port={}", c.mysql_port),
-                    format!("--tmpdir={}", s(p.tmp())),
-                    format!("--log-error={}", s(p.logs().join(format!("{kind}-error.log")))),
-                ];
-                if !data.join("mysql").is_dir() {
-                    init_mysql(core, kind, &base, &server, &data, &ini, &path_args)?;
-                }
-                let mut sp = spec("database", "database", server);
-                sp.args = vec![format!("--defaults-file={}", s(&ini))];
-                sp.args.extend(path_args);
-                sp.args.push("--console".into());
-                sp.port = Some(c.mysql_port);
-                let admin = ["mariadb-admin", "mysqladmin"].iter().find_map(|n| crate::paths::find_file(&base, &exe(n), 2));
-                if let Some(a) = admin {
-                    let mut args = vec!["-uroot".into(), format!("--port={}", c.mysql_port), "--protocol=tcp".into()];
-                    if !c.mysql_root_password.is_empty() {
-                        args.push(format!("-p{}", c.mysql_root_password));
-                    }
-                    args.push("shutdown".into());
-                    sp.stop_cmd = Some((a, args));
-                }
-                Ok(vec![sp])
+        "mariadb" | "mysql" => {
+            let kind = group;
+            let port = mysql_like_port(core, kind);
+            let dir = core.require_dir(kind)?;
+            let names: &[&str] = if kind == "mariadb" { &["mariadbd", "mysqld"] } else { &["mysqld"] };
+            let server = names
+                .iter()
+                .find_map(|n| crate::paths::find_file(&dir, &exe(n), 3))
+                .with_context(|| format!("{} not found in {}", exe(names[0]), dir.display()))?;
+            // basedir = folder that contains bin\ and share\ (works even if the zip had an extra top folder)
+            let base = server.parent().and_then(Path::parent).unwrap_or(&dir).to_path_buf();
+            let data = p.data_of(kind);
+            let ini = p.etc_of(kind).join("my.ini");
+            // replace the untouched 0.3 default (its skip-name-resolve blocked root@127.0.0.1)
+            if std::fs::read_to_string(&ini).map(|t| t == MY_INI_03).unwrap_or(false) {
+                std::fs::write(&ini, MY_INI)?;
             }
-        },
+            crate::vhost::user_file(&ini, MY_INI)?;
+            // Machine paths/port are passed on the command line (they override my.ini),
+            // so my.ini only holds your tuning and survives moves/port changes.
+            let path_args = vec![
+                format!("--basedir={}", s(&base)),
+                format!("--datadir={}", s(&data)),
+                format!("--port={port}"),
+                format!("--tmpdir={}", s(p.tmp())),
+                format!("--log-error={}", s(p.logs().join(format!("{kind}-error.log")))),
+            ];
+            #[cfg(not(windows))]
+            let path_args = {
+                let mut a = path_args;
+                a.push(format!("--socket={}", s(p.tmp().join(format!("{kind}.sock")))));
+                a
+            };
+            if !data.join("mysql").is_dir() {
+                init_mysql(core, kind, &base, &server, &data, &ini, &path_args)?;
+            }
+            let mut sp = spec(kind, kind, server);
+            sp.args = vec![format!("--defaults-file={}", s(&ini))];
+            sp.args.extend(path_args);
+            sp.port = Some(port);
+            let admins: &[&str] = if kind == "mariadb" { &["mariadb-admin", "mysqladmin"] } else { &["mysqladmin"] };
+            if let Some(a) = admins.iter().find_map(|n| crate::paths::find_file(&base, &exe(n), 2)) {
+                let mut args = vec!["-uroot".into(), format!("--port={port}"), "--protocol=tcp".into()];
+                if !c.mysql_root_password.is_empty() {
+                    args.push(format!("-p{}", c.mysql_root_password));
+                }
+                args.push("shutdown".into());
+                sp.stop_cmd = Some((a, args));
+            }
+            Ok(vec![sp])
+        }
         "postgres" => {
             let pg = core.require_exe("postgresql", "postgres")?;
             let bin = pg.parent().unwrap().to_path_buf();
@@ -336,9 +407,7 @@ pub fn prepare(core: &Core, group: &str) -> Result<Vec<ServiceSpec>> {
                 if app.cmd.trim_start().starts_with("go ") && core.find_exe("go", "go").is_none() {
                     bail!("{} is a Go app but Go is not installed (Packages tab > Go)", site.domain);
                 }
-                let (shell, args) = shell_cmd(&app.cmd);
-                let mut sp = spec(&format!("app-{}", crate::vhost::slug(&site.name)), "apps", shell);
-                sp.args = args;
+                let mut sp = shell_spec(&format!("app-{}", crate::vhost::slug(&site.name)), "apps", &app.cmd);
                 sp.cwd = Some(site.dir.clone());
                 sp.env = vec![
                     ("PORT".into(), app.port.to_string()),
@@ -356,9 +425,7 @@ pub fn prepare(core: &Core, group: &str) -> Result<Vec<ServiceSpec>> {
             let path = core.path_env();
             let mut v = vec![];
             for pr in c.processes.iter().filter(|x| x.autostart) {
-                let (shell, args) = shell_cmd(&pr.cmd);
-                let mut sp = spec(&format!("proc-{}", crate::vhost::slug(&pr.name)), "procs", shell);
-                sp.args = args;
+                let mut sp = shell_spec(&format!("proc-{}", crate::vhost::slug(&pr.name)), "procs", &pr.cmd);
                 sp.cwd = Some(match &pr.cwd {
                     Some(d) if Path::new(d).is_absolute() => d.into(),
                     Some(d) => p.root.join(d),
@@ -403,6 +470,21 @@ collation-server=utf8mb4_unicode_ci
 innodb_buffer_pool_size=256M
 max_allowed_packet=256M
 max_connections=200
+explicit_defaults_for_timestamp=1
+";
+
+const MY_INI_03: &str = "# Your MariaDB/MySQL settings. Rustagon creates this file once and never overwrites it.
+# basedir, datadir, port, tmpdir and log-error are set by Rustagon on the command line.
+[client]
+default-character-set=utf8mb4
+
+[mysqld]
+bind-address=127.0.0.1
+character-set-server=utf8mb4
+collation-server=utf8mb4_unicode_ci
+innodb_buffer_pool_size=256M
+max_allowed_packet=256M
+max_connections=200
 skip-name-resolve
 explicit_defaults_for_timestamp=1
 ";
@@ -423,10 +505,12 @@ fn init_mysql(core: &Core, kind: &str, base: &Path, server: &Path, data: &Path, 
             .find_map(|n| crate::paths::find_file(base, &exe(n), 2))
             .context("mariadb-install-db.exe not found")?;
         let mut cmd = Command::new(installer);
-        cmd.arg(format!("--datadir={}", s(data))).arg(format!("--port={}", c.mysql_port));
+        cmd.arg(format!("--datadir={}", s(data))).arg(format!("--port={}", mysql_like_port(core, kind)));
         if !c.mysql_root_password.is_empty() {
             cmd.arg(format!("--password={}", c.mysql_root_password));
         }
+        #[cfg(not(windows))]
+        cmd.arg("--auth-root-authentication-method=normal");
         run_ok(&mut cmd)?;
     } else {
         std::fs::create_dir_all(data)?;
@@ -469,9 +553,53 @@ fn test_config(exe: &Path, args: &[&str]) -> Result<()> {
 
 // ------------- High-level API -------------
 
+/// Wait until a database accepts TCP connections (first start / crash recovery can take a while).
+pub fn wait_ready(core: &Core, group: &str, secs: u64) -> Result<()> {
+    let c = core.cfg();
+    let port = match group {
+        "mariadb" | "mysql" => mysql_like_port(core, group),
+        "postgres" => c.postgres_port,
+        "redis" => c.redis_port,
+        _ => return Ok(()),
+    };
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let t = std::time::Instant::now();
+    while t.elapsed().as_secs() < secs {
+        if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(300)).is_ok() {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            return Ok(());
+        }
+        if core.sup.knows(group) && !core.sup.group_running(group) {
+            bail!("{} stopped while starting - see its log", group_label(core, group));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+    bail!("{} did not open port {port} within {secs}s", group_label(core, group))
+}
+
+/// Run SQL with PostgreSQL's psql (user postgres).
+pub fn pg_exec(core: &Core, sql: &str) -> Result<()> {
+    let psql = core.find_exe("postgresql", "psql").context("psql not found")?;
+    let c = core.cfg();
+    run_ok(Command::new(psql).args([
+        "-h",
+        "127.0.0.1",
+        "-p",
+        &c.postgres_port.to_string(),
+        "-U",
+        "postgres",
+        "-c",
+        sql,
+    ]))
+}
+
+/// Start one group (manual Start works whether or not "Auto" is ticked).
 pub fn start_group(core: &Core, group: &str) -> Result<()> {
-    if !group_enabled(core, group) {
-        return Ok(());
+    if !group_available(core, group) {
+        match group_kind(core, group) {
+            Some(k) if group != "apps" => bail!("{k} is not installed - install it in the Packages tab"),
+            _ => return Ok(()),
+        }
     }
     let specs = prepare(core, group)?;
     let c = core.cfg();
@@ -491,6 +619,29 @@ pub fn start_group(core: &Core, group: &str) -> Result<()> {
             return Err(e);
         }
     }
+    // A bad config usually makes the server exit right away: report it here (with the log)
+    // instead of showing a green light that turns grey a second later.
+    if !matches!(group, "apps" | "procs") {
+        for _ in 0..8 {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            if let Some(msg) = core.sup.crash_of(group) {
+                // the GUI's supervisor tick noticed it first
+                core.sup.stop_group(group);
+                core.sup.clear_crash(group);
+                bail!("{} exited right after starting:\n{msg}", group_label(core, group));
+            }
+            let dead = core.sup.dead_in_group(group);
+            if !dead.is_empty() {
+                let id = &dead[0];
+                // MariaDB/MySQL write their errors to <kind>-error.log, not to stdout
+                let log_id = if matches!(group, "mariadb" | "mysql") { format!("{group}-error") } else { id.clone() };
+                let tail = core.sup.log_tail(&log_id, 12);
+                core.sup.stop_group(group);
+                core.sup.clear_crash(group);
+                bail!("{} exited right after starting. Last log lines (logs/{log_id}.log):\n{tail}", group_label(core, group));
+            }
+        }
+    }
     crate::info!("{} is running", group_label(core, group));
     Ok(())
 }
@@ -506,6 +657,7 @@ pub fn restart_group(core: &Core, group: &str) -> Result<()> {
 
 pub fn start_all(core: &Core) -> Result<()> {
     let mut errors = vec![];
+    // web first, then databases etc.; Go apps/processes last (they may need the DB)
     for g in GROUPS {
         if group_enabled(core, g) && !core.sup.group_running(g) {
             if let Err(e) = start_group(core, g) {
@@ -538,15 +690,14 @@ pub fn reload(core: &Core) -> Result<()> {
 }
 
 /// Run SQL with the mysql client (used by Quick App to create databases).
-pub fn mysql_exec(core: &Core, sql: &str) -> Result<()> {
+pub fn mysql_exec(core: &Core, kind: &str, sql: &str) -> Result<()> {
     let c = core.cfg();
-    let kind = c.database.kind().context("MySQL/MariaDB is not selected")?;
     let client = ["mariadb", "mysql"]
         .iter()
         .find_map(|n| core.find_exe(kind, n))
         .context("mysql client not found")?;
     let mut cmd = Command::new(client);
-    cmd.args(["-uroot", "--protocol=tcp", &format!("--port={}", c.mysql_port), "-e", sql]);
+    cmd.args(["-uroot", "--protocol=tcp", &format!("--port={}", mysql_like_port(core, kind)), "-e", sql]);
     if !c.mysql_root_password.is_empty() {
         cmd.arg(format!("-p{}", c.mysql_root_password));
     }

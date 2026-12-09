@@ -121,6 +121,13 @@ fn run_stream(core: &Core, task: &TaskHandle, cwd: &Path, program: &Path, args: 
 
 fn composer(core: &Core, task: &TaskHandle, cwd: &Path, args: &[&str]) -> Result<()> {
     let php = core.require_exe("php", "php")?;
+    // Composer (and the CA bundle it needs for HTTPS) are fetched on first use
+    for dep in ["cacert", "composer"] {
+        if core.installed(dep).is_empty() {
+            task.status(format!("Installing {dep}..."));
+            core.install(dep, &|_, _| {})?;
+        }
+    }
     let phar = core.require_dir("composer")?.join("composer.phar");
     let mut all = vec![phar.to_str().unwrap()];
     all.extend_from_slice(args);
@@ -142,7 +149,56 @@ fn set_env(file: &Path, pairs: &[(&str, &str)]) -> Result<()> {
     Ok(())
 }
 
-pub fn create(core: &Core, task: &TaskHandle, tpl: Template, name: &str) -> Result<()> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DbEngine {
+    Auto,
+    MariaDB,
+    MySQL,
+    Postgres,
+    /// No server database (Laravel keeps SQLite)
+    None,
+}
+
+impl DbEngine {
+    pub const ALL: [DbEngine; 5] = [DbEngine::Auto, DbEngine::MariaDB, DbEngine::MySQL, DbEngine::Postgres, DbEngine::None];
+    pub fn label(self) -> &'static str {
+        match self {
+            DbEngine::Auto => "Auto",
+            DbEngine::MariaDB => "MariaDB",
+            DbEngine::MySQL => "MySQL",
+            DbEngine::Postgres => "PostgreSQL",
+            DbEngine::None => "None (SQLite)",
+        }
+    }
+    pub fn group(self) -> Option<&'static str> {
+        match self {
+            DbEngine::MariaDB => Some("mariadb"),
+            DbEngine::MySQL => Some("mysql"),
+            DbEngine::Postgres => Some("postgres"),
+            _ => None,
+        }
+    }
+    fn from_kind(k: &str) -> Self {
+        match k {
+            "mariadb" => DbEngine::MariaDB,
+            "mysql" => DbEngine::MySQL,
+            "postgresql" => DbEngine::Postgres,
+            _ => DbEngine::None,
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_lowercase().as_str() {
+            "auto" => Some(DbEngine::Auto),
+            "mariadb" => Some(DbEngine::MariaDB),
+            "mysql" => Some(DbEngine::MySQL),
+            "postgres" | "postgresql" | "pgsql" => Some(DbEngine::Postgres),
+            "none" | "sqlite" => Some(DbEngine::None),
+            _ => None,
+        }
+    }
+}
+
+pub fn create(core: &Core, task: &TaskHandle, tpl: Template, name: &str, engine: DbEngine) -> Result<()> {
     if !valid_name(name) {
         bail!("Project name may only contain letters, digits, - and _");
     }
@@ -153,17 +209,44 @@ pub fn create(core: &Core, task: &TaskHandle, tpl: Template, name: &str) -> Resu
     }
     let cfg = core.cfg();
     let db = name.replace('-', "_");
-    if tpl.needs_db() && cfg.database.kind().is_some() {
-        task.status("Creating database...");
-        if !core.sup.group_running("database") {
-            crate::services::start_group(core, "database")?;
-            std::thread::sleep(std::time::Duration::from_secs(2));
+    // Which database engine (Auto = first installed of MariaDB, MySQL, PostgreSQL)
+    let engine = if !tpl.needs_db() {
+        DbEngine::None
+    } else {
+        match engine {
+            DbEngine::Auto => ["mariadb", "mysql", "postgresql"]
+                .iter()
+                .find(|k| !core.installed(k).is_empty())
+                .map(|k| DbEngine::from_kind(k))
+                .unwrap_or(DbEngine::None),
+            e => e,
         }
-        crate::services::mysql_exec(
-            core,
-            &format!("CREATE DATABASE IF NOT EXISTS `{db}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"),
-        )?;
-        crate::info!("Created database {db}");
+    };
+    if tpl == Template::WordPress && !matches!(engine, DbEngine::MariaDB | DbEngine::MySQL) {
+        bail!("WordPress needs MariaDB or MySQL - install one in the Packages tab");
+    }
+    if let Some(group) = engine.group() {
+        task.status(format!("Creating database {db} in {}...", engine.label()));
+        if !core.sup.group_running(group) {
+            crate::services::start_group(core, group)?;
+        }
+        crate::services::wait_ready(core, group, 30)?;
+        match engine {
+            DbEngine::Postgres => {
+                // CREATE DATABASE has no IF NOT EXISTS in PostgreSQL; ignore "already exists"
+                if let Err(e) = crate::services::pg_exec(core, &format!("CREATE DATABASE \"{db}\";")) {
+                    if !e.to_string().contains("already exists") {
+                        return Err(e);
+                    }
+                }
+            }
+            _ => crate::services::mysql_exec(
+                core,
+                group,
+                &format!("CREATE DATABASE IF NOT EXISTS `{db}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"),
+            )?,
+        }
+        crate::info!("Created database {db} ({})", engine.label());
     }
     let domain = format!("{}.{}", crate::vhost::slug(name), cfg.tld);
     let scheme = if cfg.ssl { "https" } else { "http" };
@@ -175,22 +258,34 @@ pub fn create(core: &Core, task: &TaskHandle, tpl: Template, name: &str) -> Resu
         Template::Laravel | Template::LaravelFilament => {
             task.status("composer create-project laravel/laravel ...");
             composer(core, task, &www, &["create-project", "laravel/laravel", name, "--prefer-dist"])?;
-            if cfg.database.kind().is_some() {
-                set_env(
-                    &dir.join(".env"),
-                    &[
-                        ("APP_URL", &format!("{scheme}://{domain}")),
-                        ("DB_CONNECTION", if cfg.database == crate::config::Database::MySQL { "mysql" } else { "mariadb" }),
-                        ("DB_HOST", "127.0.0.1"),
-                        ("DB_PORT", &cfg.mysql_port.to_string()),
-                        ("DB_DATABASE", &db),
-                        ("DB_USERNAME", "root"),
-                        ("DB_PASSWORD", &cfg.mysql_root_password),
-                        ("MAIL_MAILER", "smtp"),
-                        ("MAIL_HOST", "127.0.0.1"),
-                        ("MAIL_PORT", &cfg.mailpit_smtp_port.to_string()),
-                    ],
-                )?;
+            let mut env: Vec<(&str, String)> = vec![
+                ("APP_URL", format!("{scheme}://{domain}")),
+                ("MAIL_MAILER", "smtp".into()),
+                ("MAIL_HOST", "127.0.0.1".into()),
+                ("MAIL_PORT", cfg.mailpit_smtp_port.to_string()),
+            ];
+            match engine {
+                DbEngine::MariaDB | DbEngine::MySQL => env.extend([
+                    ("DB_CONNECTION", if engine == DbEngine::MySQL { "mysql".into() } else { "mariadb".into() }),
+                    ("DB_HOST", "127.0.0.1".into()),
+                    ("DB_PORT", crate::services::mysql_like_port(core, engine.group().unwrap()).to_string()),
+                    ("DB_DATABASE", db.clone()),
+                    ("DB_USERNAME", "root".into()),
+                    ("DB_PASSWORD", cfg.mysql_root_password.clone()),
+                ]),
+                DbEngine::Postgres => env.extend([
+                    ("DB_CONNECTION", "pgsql".into()),
+                    ("DB_HOST", "127.0.0.1".into()),
+                    ("DB_PORT", cfg.postgres_port.to_string()),
+                    ("DB_DATABASE", db.clone()),
+                    ("DB_USERNAME", "postgres".into()),
+                    ("DB_PASSWORD", String::new()),
+                ]),
+                _ => {} // keep Laravel's default SQLite
+            }
+            let pairs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            set_env(&dir.join(".env"), &pairs)?;
+            if engine.group().is_some() {
                 let php = core.require_exe("php", "php")?;
                 task.status("php artisan migrate ...");
                 run_stream(core, task, &dir, &php, &["artisan", "migrate", "--force"])?;
@@ -233,7 +328,7 @@ pub fn create(core: &Core, task: &TaskHandle, tpl: Template, name: &str) -> Resu
                     .replace("database_name_here", &db)
                     .replace("username_here", "root")
                     .replace("password_here", &cfg.mysql_root_password)
-                    .replace("'localhost'", &format!("'127.0.0.1:{}'", cfg.mysql_port));
+                    .replace("'localhost'", &format!("'127.0.0.1:{}'", crate::services::mysql_like_port(core, engine.group().unwrap())));
                 std::fs::write(dir.join("wp-config.php"), t)?;
             }
         }
@@ -242,6 +337,6 @@ pub fn create(core: &Core, task: &TaskHandle, tpl: Template, name: &str) -> Resu
     crate::services::reload(core)?;
     let url = format!("{scheme}://{domain}");
     crate::info!("Project {name} is ready: {url}");
-    task.status(format!("Xong: {url}"));
+    task.status(format!("Done: {url}"));
     Ok(())
 }
