@@ -124,10 +124,22 @@ impl Supervisor {
         Ok(())
     }
 
-    /// Run the launcher of an external service and wait for it.
+    /// Run the launcher of an external service (`pg_ctl start -w`) and wait for it - and only
+    /// for it. Its output goes to logs/<id>-ctl.log, NOT to pipes: on Windows the server it
+    /// starts inherits the launcher's handles and keeps them open forever, so waiting for the
+    /// pipes to close (Command::output) would hang. Hard limit of 90 s on top.
     fn launch_external(&self, spec: &ServiceSpec) -> Result<Running> {
+        let log_path = self
+            .logs_dir
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(std::env::temp_dir)
+            .join(format!("{}-ctl.log", spec.id));
+        let out = std::fs::File::create(&log_path)?;
+        let err = out.try_clone()?;
         let mut cmd = Command::new(&spec.exe);
-        cmd.args(&spec.args).stdin(Stdio::null());
+        cmd.args(&spec.args).stdin(Stdio::null()).stdout(out).stderr(err);
         if let Some(c) = &spec.cwd {
             cmd.current_dir(c);
         }
@@ -135,9 +147,21 @@ impl Supervisor {
             cmd.env(k, v);
         }
         crate::platform::hide_window(&mut cmd);
-        let out = cmd.output().map_err(|e| anyhow::anyhow!("Cannot start {}: {e}", spec.exe.display()))?;
-        if !out.status.success() {
-            bail!("{} failed:\n{}{}", spec.id, String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        let mut child = cmd.spawn().map_err(|e| anyhow::anyhow!("Cannot start {}: {e}", spec.exe.display()))?;
+        let t = Instant::now();
+        let status = loop {
+            if let Some(st) = child.try_wait()? {
+                break st;
+            }
+            if t.elapsed() > Duration::from_secs(90) {
+                let _ = child.kill();
+                bail!("{} did not finish starting within 90 s - see {}", spec.id, log_path.display());
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        };
+        if !status.success() {
+            let text = std::fs::read_to_string(&log_path).unwrap_or_default();
+            bail!("{} failed to start:\n{}", spec.id, text.trim());
         }
         Ok(Running {
             spec: spec.clone(),
@@ -181,7 +205,8 @@ impl Supervisor {
         let Some(mut r) = r else { return };
         if let Some((exe, args)) = &r.spec.stop_cmd {
             let mut c = Command::new(exe);
-            c.args(args);
+            // never let a stop command hold our stdout/stderr (same pipe issue as above)
+            c.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
             crate::platform::hide_window(&mut c);
             let _ = c.status();
             let t = Instant::now();
@@ -304,5 +329,37 @@ impl Supervisor {
 
     pub fn running_ids(&self) -> Vec<String> {
         self.inner.lock().unwrap().keys().cloned().collect()
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// A launcher that leaves a background child holding stdout (what pg_ctl does on
+    /// Windows) must not block the start.
+    #[test]
+    fn external_launcher_with_lingering_child_returns() {
+        let dir = std::env::temp_dir().join(format!("rgn-sup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sup = Supervisor::new(dir.clone());
+        let spec = ServiceSpec {
+            id: "fake".into(),
+            group: "fake".into(),
+            exe: "/bin/sh".into(),
+            args: vec!["-c".into(), "sleep 20 & echo server started".into()],
+            raw_args: None,
+            cwd: None,
+            env: vec![],
+            port: None,
+            restart: false,
+            stop_cmd: None,
+            external: true,
+        };
+        let t = Instant::now();
+        sup.start(spec).unwrap();
+        assert!(t.elapsed() < Duration::from_secs(5), "start blocked on the child's pipes");
+        assert!(std::fs::read_to_string(dir.join("fake-ctl.log")).unwrap().contains("server started"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

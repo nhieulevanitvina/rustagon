@@ -382,9 +382,15 @@ pub fn prepare(core: &Core, group: &str) -> Result<Vec<ServiceSpec>> {
             let _ = pg; // postgres.exe must exist (checked above)
             let stop = vec!["stop".into(), "-D".into(), s(&data), "-m".into(), "fast".into(), "-w".into()];
             // a server left running from this data folder (e.g. after a crash): stop it cleanly first
-            if Command::new(&pg_ctl).args(["status", "-D", &s(&data)]).output().map(|o| o.status.success()).unwrap_or(false) {
+            let quiet = |args: &[String]| {
+                let mut c = Command::new(&pg_ctl);
+                c.args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+                crate::platform::hide_window(&mut c);
+                c.status().map(|st| st.success()).unwrap_or(false)
+            };
+            if quiet(&["status".into(), "-D".into(), s(&data)]) {
                 crate::info!("PostgreSQL from {} was still running - restarting it", data.display());
-                let _ = Command::new(&pg_ctl).args(&stop).output();
+                quiet(&stop);
             }
             let mut sp = spec("postgres", "postgres", pg_ctl.clone());
             // postgresql.conf / pg_hba.conf in the data folder are yours to edit
