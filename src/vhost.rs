@@ -484,7 +484,14 @@ pub fn hosts_with_block(current: &str, domains: &[String]) -> String {
 
 pub fn apply_hosts(domains: &[String]) -> Result<()> {
     let path = crate::platform::hosts_file();
-    let current = std::fs::read_to_string(&path).unwrap_or_default();
+    let current = match std::fs::read(&path) {
+        Ok(b) => String::from_utf8(b).map_err(|_| {
+            // never rewrite a file we cannot read faithfully (it would lose the user's entries)
+            anyhow::anyhow!("hosts file is not UTF-8 text - save it as UTF-8 once, then click Reload")
+        })?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
     let desired = hosts_with_block(&current, domains);
     if desired == current {
         return Ok(());
@@ -501,7 +508,13 @@ pub fn apply_hosts(domains: &[String]) -> Result<()> {
             let rgn = std::env::current_exe()?.with_file_name(crate::paths::exe("rgn"));
             crate::info!("Administrator rights are needed to edit the hosts file...");
             crate::platform::run_elevated(&rgn, &["hosts-apply".into(), tmp.display().to_string()])?;
+            let _ = std::fs::remove_file(&tmp);
+            // the elevated process' exit code is not visible here: check the result
+            if std::fs::read_to_string(&path).ok().as_deref() != Some(desired.as_str()) {
+                anyhow::bail!("the hosts file was not changed (blocked by antivirus?)");
+            }
             crate::info!("Updated hosts file ({} domain(s))", domains.len());
+            crate::info!("Tip: Tools > 'Edit hosts without UAC' (or: rgn hosts-grant) stops this prompt");
             Ok(())
         }
         Err(e) => Err(e.into()),

@@ -95,6 +95,38 @@ pub fn run_elevated(exe: &Path, args: &[String]) -> Result<()> {
     }
 }
 
+/// One-time: give the current Windows user Modify rights on the hosts file, so Rustagon can
+/// update its block without a UAC prompt every time. Asks for UAC once.
+pub fn grant_hosts_write() -> Result<()> {
+    let hosts = hosts_file();
+    if std::fs::OpenOptions::new().append(true).open(&hosts).is_ok() {
+        return Ok(()); // already writable
+    }
+    #[cfg(windows)]
+    {
+        // whoami /user /fo csv /nh -> "laptop\\develop","S-1-5-21-..."
+        let out = hide_window(Command::new("whoami").args(["/user", "/fo", "csv", "/nh"])).output()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let sid = text
+            .split(',')
+            .map(|s| s.trim().trim_matches('"'))
+            .find(|s| s.starts_with("S-1-"))
+            .ok_or_else(|| anyhow::anyhow!("could not read the current user's SID"))?
+            .to_string();
+        let icacls = Path::new(&std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join(r"System32\icacls.exe");
+        run_elevated(&icacls, &[hosts.display().to_string(), "/grant".into(), format!("*{sid}:(M)")])?;
+    }
+    #[cfg(not(windows))]
+    {
+        bail!("only needed on Windows");
+    }
+    #[allow(unreachable_code)]
+    if std::fs::OpenOptions::new().append(true).open(&hosts).is_err() {
+        bail!("the hosts file is still read-only for this user");
+    }
+    Ok(())
+}
+
 pub fn hosts_file() -> std::path::PathBuf {
     if cfg!(windows) {
         let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());

@@ -1087,6 +1087,16 @@ impl App {
                         Err(e) => self.error = Some(e.to_string()),
                     }
                 }
+                if ui
+                    .button("🔓 Edit hosts without UAC")
+                    .on_hover_text("One UAC prompt now: lets your Windows user edit the hosts file,\nso starting the web server no longer asks for an admin password")
+                    .clicked()
+                {
+                    match platform::grant_hosts_write() {
+                        Ok(_) => crate_info("hosts file is now writable - no more UAC prompts when sites change"),
+                        Err(e) => self.error = Some(format!("{e:#}")),
+                    }
+                }
                 if ui.button("📝 Edit hosts file").clicked() {
                     platform::open(&platform::hosts_file().display().to_string());
                 }

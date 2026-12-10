@@ -68,6 +68,8 @@ enum Cmd {
     TrustCa,
     /// Add bin\shims to the user PATH
     PathAdd,
+    /// Let your Windows user edit the hosts file (one UAC prompt, then never again)
+    HostsGrant,
     /// (internal) write the hosts file - invoked elevated
     #[command(hide = true)]
     HostsApply { file: String },
@@ -268,6 +270,10 @@ fn main() -> Result<()> {
             rustagon::ssl::ensure_ca(&core.paths.ssl())?;
             rustagon::platform::trust_ca(&rustagon::ssl::files(&core.paths.ssl()).ca_cert)?;
             println!("OK: Root CA trusted");
+        }
+        Cmd::HostsGrant => {
+            rustagon::platform::grant_hosts_write()?;
+            println!("OK: the hosts file is writable for this user - no more UAC prompts");
         }
         Cmd::PathAdd => {
             core.write_shims()?;
