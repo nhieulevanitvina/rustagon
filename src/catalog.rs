@@ -162,14 +162,10 @@ impl Catalog {
                 repo: "dbeaver/dbeaver".into(),
                 asset: r"(?i)^dbeaver-ce-[\d.]+-(windows-x86_64|win32\.win32\.x86_64)\.zip$".into(),
             }),
-            e("innoextract", "innoextract", "innoextract (unpacks installers - used for pgAdmin)", Source::GithubLatest {
-                repo: "dscharrer/innoextract".into(),
-                asset: r"(?i)^innoextract-[\d.]+-windows\.zip$".into(),
-            }),
         ];
-        // pgAdmin has no portable zip: Rustagon downloads the installer and unpacks it with
-        // innoextract (nothing is installed in Windows)
-        let mut pga = e("pgadmin", "pgadmin", "pgAdmin 4 (PostgreSQL GUI, unpacked portable)", Source::Scrape {
+        // pgAdmin has no portable zip: Rustagon runs its installer silently in per-user mode
+        // into bin\pgadmin\<version> and removes its Windows registration (see core.rs)
+        let mut pga = e("pgadmin", "pgadmin", "pgAdmin 4 (PostgreSQL GUI, portable)", Source::Scrape {
             page: "https://ftp.postgresql.org/pub/pgadmin/pgadmin4/".into(),
             pattern: r#"href="v(\d+\.\d+)/""#.into(),
             url: "https://ftp.postgresql.org/pub/pgadmin/pgadmin4/v{v}/windows/pgadmin4-{v}-x64.exe".into(),
@@ -288,8 +284,11 @@ pub fn github_recent(repo: &str, asset: &str, count: usize, kind: &str, label: &
         let ver = rel["tag_name"].as_str().unwrap_or("").trim_start_matches('v').to_string();
         let mut lbl = format!("{label} {ver}");
         if kind == "frankenphp" {
-            if let Some(m) = php.captures(rel["body"].as_str().unwrap_or("")) {
-                lbl.push_str(&format!(" (PHP {})", &m[1]));
+            // notes also mention older PHP versions (fixes, minimums): the newest one is the
+            // embedded PHP (the Dashboard shows the exact version from `frankenphp version`)
+            let body = rel["body"].as_str().unwrap_or("");
+            if let Some(v) = php.captures_iter(body).map(|m| m[1].to_string()).max_by(|a, b| version_key(a).cmp(&version_key(b))) {
+                lbl.push_str(&format!(" (PHP {v})"));
             }
         }
         out.push(Entry {

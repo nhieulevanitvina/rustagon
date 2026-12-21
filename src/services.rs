@@ -32,7 +32,7 @@ pub fn group_label(core: &Core, g: &str) -> String {
         "postgres" => "PostgreSQL".into(),
         "redis" => "Redis".into(),
         "mailpit" => "Mailpit".into(),
-        "apps" => format!("Go apps ({})", app_sites(core).len()),
+        "apps" => format!("Apps ({})", app_sites(core).len()),
         "procs" => format!("Processes ({})", c.processes.len()),
         _ => g.into(),
     }

@@ -405,36 +405,109 @@ impl Core {
         Ok(())
     }
 
-    /// pgAdmin ships only as an Inno Setup installer: unpack it with innoextract (no install,
-    /// no registry), keep the files, delete the installer.
+    /// pgAdmin ships only as an Inno Setup installer that innoextract cannot read (newer Inno
+    /// Setup). Run it silently in per-user mode (/CURRENTUSER: no admin, no UAC) straight into
+    /// the version folder, then remove what it registered in Windows (uninstall entry, Start
+    /// menu / desktop shortcuts) and its uninstaller: the folder is then a portable pgAdmin.
     fn unpack_pgadmin(&self, dir: &std::path::Path) -> Result<()> {
         let setup = dir.join(catalog::PGADMIN_SETUP);
         if !setup.exists() {
-            return Ok(()); // Quick add of an already unpacked/installed pgAdmin folder
+            return Ok(()); // Quick add of an already installed pgAdmin folder
         }
-        if self.find_exe("innoextract", "innoextract").is_none() {
-            crate::info!("Installing innoextract (needed to unpack pgAdmin)...");
-            self.install("innoextract", &|_, _| {})?;
+        #[cfg(not(windows))]
+        {
+            anyhow::bail!("pgAdmin can only be set up on Windows");
         }
-        let ie = self.require_exe("innoextract", "innoextract")?;
-        let log = self.paths.logs().join("pgadmin-unpack.log");
-        let mut cmd = std::process::Command::new(&ie);
-        cmd.arg("--silent").arg("--extract").arg("--output-dir").arg(dir).arg(&setup);
-        cmd.stdout(std::fs::File::create(&log)?).stderr(std::fs::File::create(self.paths.logs().join("pgadmin-unpack.err"))?);
-        crate::platform::hide_window(&mut cmd);
-        let st = cmd.status()?;
-        let err = std::fs::read_to_string(self.paths.logs().join("pgadmin-unpack.err")).unwrap_or_default();
-        if !st.success() || find_file(dir, &exe("pgAdmin4"), 4).is_none() {
-            anyhow::bail!(
-                "innoextract could not unpack this pgAdmin installer (it may use a newer Inno Setup).\n{}\n\
-                 Workaround: install pgAdmin normally once, then Packages > Quick add > pgadmin > Folder... \
-                 (choose its install folder)",
-                err.trim()
+        #[allow(unreachable_code)]
+        {
+            let log = self.paths.logs().join("pgadmin-setup.log");
+            let _ = std::fs::remove_file(&log);
+            crate::info!("Unpacking pgAdmin (silent per-user setup into {})...", dir.display());
+            let mut child = std::process::Command::new(&setup)
+                .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-", "/CURRENTUSER", "/NOICONS", "/NOCANCEL"])
+                .arg(format!("/DIR={}", dir.display()))
+                .arg(format!("/LOG={}", log.display()))
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map_err(|e| anyhow!("Cannot run the pgAdmin installer: {e}"))?;
+            let started = std::time::Instant::now();
+            let status = loop {
+                if let Some(st) = child.try_wait()? {
+                    break Some(st);
+                }
+                if started.elapsed() > std::time::Duration::from_secs(600) {
+                    let _ = child.kill();
+                    break None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            };
+            self.cleanup_pgadmin_registration(dir);
+            let ok = status.is_some_and(|s| s.success()) && find_file(dir, &exe("pgAdmin4"), 4).is_some();
+            if !ok {
+                let tail: Vec<String> = std::fs::read_to_string(&log)
+                    .unwrap_or_default()
+                    .lines()
+                    .rev()
+                    .take(15)
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                anyhow::bail!(
+                    "pgAdmin setup failed ({}). Last lines of logs\\pgadmin-setup.log:\n{}",
+                    status.map(|s| format!("exit {:?}", s.code())).unwrap_or_else(|| "timed out".into()),
+                    tail.join("\n")
+                );
+            }
+            let _ = std::fs::remove_file(&setup);
+            Ok(())
+        }
+    }
+
+    /// Undo what the pgAdmin setup registered in Windows for this folder (best effort).
+    fn cleanup_pgadmin_registration(&self, dir: &std::path::Path) {
+        // uninstaller files
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let n = e.file_name().to_string_lossy().to_lowercase();
+                if n.starts_with("unins") && (n.ends_with(".exe") || n.ends_with(".dat") || n.ends_with(".msg")) {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            let d = dir.display().to_string().replace('\'', "''");
+            let script = format!(
+                r#"$d = '{d}'.TrimEnd('\')
+Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' -ErrorAction SilentlyContinue | ForEach-Object {{
+  $loc = (Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue).InstallLocation
+  if ($loc -and $loc.TrimEnd('\') -ieq $d) {{ Remove-Item $_.PSPath -Recurse -Force }}
+}}
+$sh = New-Object -ComObject WScript.Shell
+$roots = @([Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('Desktop'))
+Get-ChildItem $roots -Recurse -Filter *.lnk -ErrorAction SilentlyContinue | ForEach-Object {{
+  $t = $sh.CreateShortcut($_.FullName).TargetPath
+  if ($t -and $t.StartsWith($d, [StringComparison]::OrdinalIgnoreCase)) {{
+    $par = $_.Directory.FullName
+    Remove-Item $_.FullName -Force
+    if (($roots -notcontains $par) -and -not (Get-ChildItem $par -Force)) {{ Remove-Item $par -Force }}
+  }}
+}}"#
             );
+            let mut cmd = std::process::Command::new("powershell");
+            cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            crate::platform::hide_window(&mut cmd);
+            if let Err(e) = cmd.status() {
+                crate::warn!("pgAdmin: could not remove its Windows registration: {e}");
+            }
         }
-        let _ = std::fs::remove_file(&setup);
-        let _ = std::fs::remove_dir_all(dir.join("tmp")); // installer-only files
-        Ok(())
     }
 
     /// config_local.py next to pgAdmin's web app: keep its data in Rustagon\data\pgadmin.
@@ -626,7 +699,7 @@ impl Core {
         const KNOWN: &[&str] = &[
             "php", "nginx", "frankenphp", "mariadb", "postgresql", "redis", "mailpit", "nodejs",
             "composer", "go", "git", "heidisql", "adminer", "cacert", "shims", "python", "uv", "dbeaver",
-            "pgadmin", "innoextract",
+            "pgadmin",
         ];
         if let Ok(rd) = std::fs::read_dir(self.paths.bin()) {
             let mut kinds: Vec<String> = rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();

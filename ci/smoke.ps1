@@ -27,7 +27,12 @@ function Fail($msg) {
 }
 function WaitHttp($url, $secs) {
     for ($i = 0; $i -lt $secs; $i += 2) {
-        try { return (Invoke-WebRequest -UseBasicParsing $url -TimeoutSec 20).Content } catch { Start-Sleep 2 }
+        try {
+            $c = (Invoke-WebRequest -UseBasicParsing $url -TimeoutSec 20).Content
+            # a response without a text Content-Type comes back as bytes
+            if ($c -is [byte[]]) { $c = [Text.Encoding]::UTF8.GetString($c) }
+            return $c
+        } catch { Start-Sleep 2 }
     }
     return $null
 }
@@ -128,7 +133,9 @@ import sys, six
 from http.server import BaseHTTPRequestHandler, HTTPServer
 class H(BaseHTTPRequestHandler):
     def do_GET(self):
-        self.send_response(200); self.end_headers()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.end_headers()
         self.wfile.write(("py ok %s six %s\n" % (sys.version.split()[0], six.__version__)).encode())
 HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 '@
@@ -150,9 +157,13 @@ $out = (& $rgn install pgadmin 2>&1) -join "`n"; $code = $LASTEXITCODE
 Note "--- rgn install pgadmin (exit $code):`n$out"
 $pga = Get-ChildItem "$root\bin\pgadmin" -Recurse -Filter pgAdmin4.exe -ErrorAction SilentlyContinue | Select-Object -First 1
 $cfg = Get-ChildItem "$root\bin\pgadmin" -Recurse -Filter config_local.py -ErrorAction SilentlyContinue | Select-Object -First 1
-# innoextract may not understand the newest Inno Setup: reported, but not a failure
-if (($code -eq 0) -and $pga -and $cfg) { Note "PASS  install pgAdmin (unpacked + config_local.py)" }
-else { Note "WARN  install pgAdmin: innoextract could not unpack it (see output above)" }
+# the uninstall entry the silent setup creates must have been removed again
+$left = Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' -ErrorAction SilentlyContinue |
+    Where-Object { (Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue).InstallLocation -like "$root\bin\pgadmin\*" }
+Note "--- pgAdmin: exe=$($pga.FullName) config=$($cfg.FullName) uninstall-entries-left=$(@($left).Count)"
+# third-party installer: reported, but not a failure of Rustagon itself
+if (($code -eq 0) -and $pga -and $cfg -and -not $left) { Note "PASS  install pgAdmin (portable + config_local.py, no uninstall entry)" }
+else { Note "WARN  install pgAdmin: see output above and logs\pgadmin-setup.log" }
 
 Step "Summary"
 Get-Content $result | Select-String "^(PASS|FAIL|WARN)" | ForEach-Object { Write-Host $_ }

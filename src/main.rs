@@ -417,7 +417,7 @@ impl App {
                 }
                 let mut auto = *auto0;
                 if g == "apps" {
-                    ui.add_enabled(false, egui::Checkbox::new(&mut auto, "")).on_disabled_hover_text("Go apps start with the web server");
+                    ui.add_enabled(false, egui::Checkbox::new(&mut auto, "")).on_disabled_hover_text("Apps (Go, Python, ...) start with the web server");
                 } else if ui.checkbox(&mut auto, "").changed() {
                     if let Err(e) = services::set_group_autostart(&self.core, g, auto) {
                         self.error = Some(e.to_string());

@@ -293,7 +293,7 @@ by Nginx / FrankenPHP, exactly like Go apps. Logs: `logs\app-api.log`.
 |---|---|
 | HeidiSQL | MariaDB + PostgreSQL (Rustagon copies `libpq.dll` next to it) |
 | DBeaver CE | Official zip with Java included; opened with `-data data\dbeaver` |
-| pgAdmin 4 | No portable zip exists: Rustagon downloads the installer and **unpacks** it with innoextract (no install, no registry), then writes `config_local.py` so its data stays in `data\pgadmin`. If a future installer cannot be unpacked, install pgAdmin normally once and use Quick add > pgadmin > Folder |
+| pgAdmin 4 | No portable zip exists: Rustagon runs the official installer **silently in per-user mode** (no admin rights) straight into `bin\pgadmin\<version>`, then removes its uninstall entry, shortcuts and uninstaller, and writes `config_local.py` so its data stays in `data\pgadmin`. Delete it from the Packages tab like any other package |
 | Adminer | In the browser: `http://localhost/adminer/` |
 
 The Dashboard's **Database** button opens the only installed tool, or shows a menu when there are several.
