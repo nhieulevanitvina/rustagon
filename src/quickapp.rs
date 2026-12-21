@@ -14,15 +14,17 @@ pub enum Template {
     Symfony,
     WordPress,
     Go,
+    Python,
 }
 
 impl Template {
-    pub const ALL: [Template; 6] = [
+    pub const ALL: [Template; 7] = [
         Template::Laravel,
         Template::LaravelFilament,
         Template::WordPress,
         Template::Symfony,
         Template::Go,
+        Template::Python,
         Template::Blank,
     ];
     pub fn label(self) -> &'static str {
@@ -33,6 +35,7 @@ impl Template {
             Template::Symfony => "Symfony (webapp)",
             Template::WordPress => "WordPress",
             Template::Go => "Go (net/http)",
+            Template::Python => "Python (blank + .venv)",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
@@ -43,13 +46,24 @@ impl Template {
             "symfony" => Some(Template::Symfony),
             "wordpress" | "wp" => Some(Template::WordPress),
             "go" | "golang" => Some(Template::Go),
+            "python" | "py" => Some(Template::Python),
             _ => None,
         }
     }
     fn needs_db(self) -> bool {
-        !matches!(self, Template::Blank | Template::Go)
+        !matches!(self, Template::Blank | Template::Go | Template::Python)
     }
 }
+
+const PY_SITE: &str = r#"# Rustagon settings for this project.
+# Uncomment ONE cmd line (or write your own), then click Reload: Rustagon runs it with
+# PORT set (and {port} replaced), and https://<name>.test is proxied to it.
+#
+# cmd = "uv run uvicorn main:app --reload --port {port}"           # FastAPI / Starlette
+# cmd = "uv run flask --app app run --debug --port {port}"         # Flask
+# cmd = "uv run python manage.py runserver 127.0.0.1:{port}"       # Django
+# cmd = ".venv\Scripts\python.exe main.py"                         # anything else (read PORT)
+"#;
 
 const GO_MAIN: &str = r#"package main
 
@@ -314,6 +328,24 @@ pub fn create(core: &Core, task: &TaskHandle, tpl: Template, name: &str, engine:
             run_stream(core, task, &dir, &go, &["mod", "init", name])?;
             std::fs::write(dir.join("main.go"), GO_MAIN)?;
             std::fs::write(dir.join(".gitignore"), "/tmp\n*.exe\n")?;
+        }
+        Template::Python => {
+            let py = core.require_exe("python", "python")?;
+            std::fs::create_dir_all(&dir)?;
+            let py_s = py.display().to_string();
+            match core.find_exe("uv", "uv") {
+                Some(uv) => {
+                    task.status("uv venv ...");
+                    run_stream(core, task, &dir, &uv, &["venv", "--python", &py_s])?;
+                }
+                None => {
+                    task.status("python -m venv .venv ...");
+                    run_stream(core, task, &dir, &py, &["-m", "venv", ".venv"])?;
+                }
+            }
+            std::fs::write(dir.join(".rustagon.toml"), PY_SITE)?;
+            std::fs::write(dir.join(".gitignore"), ".venv/\n__pycache__/\n*.pyc\n")?;
+            crate::info!("Python project {name}: install your framework (e.g. cd www/{name} && uv pip install fastapi uvicorn), then set cmd in .rustagon.toml");
         }
         Template::Symfony => {
             task.status("composer create-project symfony/skeleton ...");

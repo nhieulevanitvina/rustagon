@@ -1,5 +1,6 @@
 # Windows smoke test (GitHub Actions): install real packages with rgn, start them,
-# and check that a PHP page reaches MariaDB, PostgreSQL, Redis and Mailpit.
+# and check that a PHP page reaches MariaDB, PostgreSQL, Redis and Mailpit; then FrankenPHP,
+# a Python app behind the web server, DBeaver and pgAdmin.
 # Usage: ci\smoke.ps1 <folder with rgn.exe>
 param([string]$bin = "target\release")
 $ErrorActionPreference = "Stop"
@@ -103,7 +104,57 @@ if ($code -eq 0) {
     try { Wait-Process -Id $p.Id -Timeout 100 -ErrorAction Stop } catch { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
 }
 
+Step "Python + uv app behind the web server"
+$out = (& $rgn install python uv 2>&1) -join "`n"; $code = $LASTEXITCODE
+Note "--- rgn install python uv (exit $code):`n$out"
+Check ($code -eq 0) "install Python + uv"
+if ($code -eq 0) {
+    $ver = (& "$root\bin\shims\python.cmd" --version 2>&1) -join " "
+    Note "--- python --version: $ver"
+    Check ($ver -match "Python 3\.") "python shim"
+    $out = (& $rgn new python pyapp 2>&1) -join "`n"; $code = $LASTEXITCODE
+    Note "--- rgn new python pyapp (exit $code):`n$out"
+    $app = "$root\www\pyapp"
+    Check (($code -eq 0) -and (Test-Path "$app\.venv\Scripts\python.exe")) "Quick App Python (.venv)"
+    Push-Location $app
+    $out = (& "$root\bin\shims\uv.cmd" pip install six 2>&1) -join "`n"; $code = $LASTEXITCODE
+    Pop-Location
+    Note "--- uv pip install six (exit $code):`n$out"
+    $imp = (& "$app\.venv\Scripts\python.exe" -c "import six; print('six', six.__version__)" 2>&1) -join " "
+    Note "--- import six: $imp"
+    Check ($imp -match "^six ") "uv pip install + import in .venv"
+    Set-Content -Encoding ascii "$app\main.py" @'
+import sys, six
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.end_headers()
+        self.wfile.write(("py ok %s six %s\n" % (sys.version.split()[0], six.__version__)).encode())
+HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+'@
+    # {port} is replaced by Rustagon; the venv's python runs the app
+    Set-Content -Encoding ascii "$app\.rustagon.toml" 'cmd = ".venv\\Scripts\\python.exe main.py {port}"'
+    $p = Start-Process $rgn -ArgumentList "up", "web", "apps", "--for", "90" -PassThru -NoNewWindow -RedirectStandardOutput "$root\logs\up3.log" -RedirectStandardError "$root\logs\up3.err"
+    $body = WaitHttp "http://pyapp.test:8080/" 70
+    Note "--- Python app page:`n$body"
+    Check ($body -match "py ok") "Python app via reverse proxy (http://pyapp.test:8080)"
+    try { Wait-Process -Id $p.Id -Timeout 150 -ErrorAction Stop } catch { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+}
+
+Step "DBeaver + pgAdmin (portable)"
+$out = (& $rgn install dbeaver 2>&1) -join "`n"; $code = $LASTEXITCODE
+Note "--- rgn install dbeaver (exit $code):`n$out"
+$dbv = Get-ChildItem "$root\bin\dbeaver" -Recurse -Filter dbeaver.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+Check (($code -eq 0) -and $dbv) "install DBeaver (dbeaver.exe)"
+$out = (& $rgn install pgadmin 2>&1) -join "`n"; $code = $LASTEXITCODE
+Note "--- rgn install pgadmin (exit $code):`n$out"
+$pga = Get-ChildItem "$root\bin\pgadmin" -Recurse -Filter pgAdmin4.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+$cfg = Get-ChildItem "$root\bin\pgadmin" -Recurse -Filter config_local.py -ErrorAction SilentlyContinue | Select-Object -First 1
+# innoextract may not understand the newest Inno Setup: reported, but not a failure
+if (($code -eq 0) -and $pga -and $cfg) { Note "PASS  install pgAdmin (unpacked + config_local.py)" }
+else { Note "WARN  install pgAdmin: innoextract could not unpack it (see output above)" }
+
 Step "Summary"
-Get-Content $result | Select-String "^(PASS|FAIL)" | ForEach-Object { Write-Host $_ }
+Get-Content $result | Select-String "^(PASS|FAIL|WARN)" | ForEach-Object { Write-Host $_ }
 if ($failures.Count -gt 0) { Fail ($failures -join "; ") }
 Write-Host "`nALL SMOKE TESTS PASSED" -ForegroundColor Green

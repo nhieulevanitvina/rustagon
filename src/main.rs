@@ -329,12 +329,15 @@ impl App {
             self.error = Some(format!("Cannot open terminal: {e}"));
         }
     }
-    fn open_database_tool(&mut self) {
-        if let Some(h) = self.core.find_exe("heidisql", "heidisql") {
-            self.core.sync_heidisql_libs(); // libpq.dll for PostgreSQL connections
-            let _ = std::process::Command::new(h).spawn();
+    /// Open a database GUI: the one picked, or the first installed (HeidiSQL, DBeaver, pgAdmin, Adminer).
+    fn open_database_tool(&mut self, which: Option<&str>) {
+        let tool = which.map(str::to_string).or_else(|| self.core.installed_db_tools().first().map(|s| s.to_string()));
+        if let Some(t) = tool.filter(|t| t != "adminer") {
+            if let Err(e) = self.core.open_tool(&t) {
+                self.error = Some(format!("{e:#}"));
+            }
         } else if self.core.installed("adminer").is_empty() {
-            self.error = Some("No database tool installed - install HeidiSQL or Adminer in the Packages tab.".into());
+            self.error = Some("No database tool installed - install HeidiSQL, DBeaver, pgAdmin or Adminer in the Packages tab.".into());
         } else {
             let c = self.core.cfg();
             let port = if c.http_port == 80 { String::new() } else { format!(":{}", c.http_port) };
@@ -475,6 +478,22 @@ impl App {
                 }
             }
         });
+        // Language runtimes used from the Terminal / shims and by apps
+        let runtimes: Vec<(&str, &str)> = [("python", "Python"), ("go", "Go"), ("nodejs", "Node.js")]
+            .into_iter()
+            .filter(|(k, _)| self.snap.installed.contains_key(*k))
+            .collect();
+        if !runtimes.is_empty() {
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Runtimes:").strong()).on_hover_text("Versions used by the Terminal, bin\\shims and your apps");
+                for (k, label) in runtimes {
+                    ui.label(label);
+                    self.version_combo(ui, k, &format!("ver-rt-{k}"), Some("apps"));
+                    ui.add_space(8.0);
+                }
+            });
+        }
         if cfg.uses_php_cgi() && rows.iter().any(|r| r.0 == "web") && !self.snap.installed.contains_key("php") {
             ui.colored_label(ORANGE, format!("⚠ {} needs PHP - install a PHP version in Packages.", cfg.web_server.label()));
         }
@@ -496,8 +515,36 @@ impl App {
             if ui.add(big("🌐 Web")).clicked() {
                 self.open_web();
             }
-            if ui.add(big("🗄 Database")).on_hover_text("HeidiSQL if installed, else Adminer").clicked() {
-                self.open_database_tool();
+            // from the cached snapshot (no disk access per frame)
+            let tools: Vec<&str> = ["heidisql", "dbeaver", "pgadmin"]
+                .into_iter()
+                .filter(|k| self.snap.installed.get(*k).is_some_and(|(v, _)| !v.is_empty()))
+                .collect();
+            let has_adminer = self.snap.installed.contains_key("adminer");
+            if tools.len() + has_adminer as usize > 1 {
+                let mut pick: Option<&str> = None;
+                ui.menu_button(RichText::new("🗄 Database ▾").size(15.0), |ui| {
+                    for t in &tools {
+                        let name = match *t {
+                            "heidisql" => "HeidiSQL",
+                            "dbeaver" => "DBeaver",
+                            _ => "pgAdmin 4",
+                        };
+                        if ui.button(name).clicked() {
+                            pick = Some(t);
+                            ui.close();
+                        }
+                    }
+                    if has_adminer && ui.button("Adminer (browser)").clicked() {
+                        pick = Some("adminer");
+                        ui.close();
+                    }
+                });
+                if let Some(t) = pick {
+                    self.open_database_tool(Some(t));
+                }
+            } else if ui.add(big("🗄 Database")).on_hover_text("Database GUI (install HeidiSQL, DBeaver, pgAdmin or Adminer in Packages)").clicked() {
+                self.open_database_tool(None);
             }
             if ui.add(big("⌨ Terminal")).clicked() {
                 self.open_terminal();
@@ -706,7 +753,7 @@ impl App {
                     .show_ui(ui, |ui| {
                         for k in [
                             "php", "nginx", "frankenphp", "mariadb", "postgresql", "redis", "mailpit", "go",
-                            "nodejs", "composer", "git", "heidisql",
+                            "nodejs", "python", "uv", "composer", "git", "heidisql", "dbeaver", "pgadmin",
                         ] {
                             if ui.selectable_label(self.qa_kind == k, k).clicked() {
                                 self.qa_kind = k.into();

@@ -53,7 +53,7 @@ pub struct App {
 /// Optional per-site settings file: www/<site>/.rustagon.toml
 ///
 /// ```toml
-/// cmd     = "air"                      # command to run (gets PORT in its environment)
+/// cmd     = "air"                      # command to run (gets PORT in its environment; {port} is replaced)
 /// port    = 8200                       # fixed port (otherwise assigned from app_port_start)
 /// root    = "dist"                     # custom document root for PHP/static sites
 /// auto    = false                      # no generated vhost: write your own in etc/<server>/sites/

@@ -45,6 +45,73 @@ pub fn download(url: &str, dest: &Path, sha256: Option<&str>, progress: Progress
     Ok(())
 }
 
+/// Is this file name an archive Rustagon can unpack (.zip, .tar.gz, .tgz)?
+pub fn is_archive(name: &str) -> bool {
+    let n = name.to_lowercase();
+    n.ends_with(".zip") || n.ends_with(".tar.gz") || n.ends_with(".tgz")
+}
+
+/// File name without its archive extension: "cpython-3.13.1.tar.gz" -> "cpython-3.13.1"
+pub fn strip_archive_ext(name: &str) -> &str {
+    let l = name.to_lowercase();
+    for ext in [".tar.gz", ".tgz", ".zip"] {
+        if l.ends_with(ext) {
+            return &name[..name.len() - ext.len()];
+        }
+    }
+    name
+}
+
+/// Extract a .zip or .tar.gz into `target` (single top folder stripped, like extract_zip).
+pub fn extract_archive(path: &Path, target: &Path) -> Result<()> {
+    let n = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if n.ends_with(".tar.gz") || n.ends_with(".tgz") { extract_targz(path, target) } else { extract_zip(path, target) }
+}
+
+pub fn extract_targz(path: &Path, target: &Path) -> Result<()> {
+    let open = || -> Result<tar::Archive<flate2::read::GzDecoder<File>>> {
+        Ok(tar::Archive::new(flate2::read::GzDecoder::new(File::open(path)?)))
+    };
+    // pass 1: names (for the common top folder)
+    let mut names = vec![];
+    for e in open()?.entries().context("Invalid .tar.gz file")? {
+        let e = e?;
+        names.push(e.path()?.to_path_buf());
+    }
+    let strip = common_root(&names);
+    std::fs::create_dir_all(target)?;
+    for e in open()?.entries()? {
+        let mut e = e?;
+        let p = e.path()?.to_path_buf();
+        // no absolute paths or ".." (zip-slip)
+        if p.components().any(|c| !matches!(c, Component::Normal(_) | Component::CurDir)) {
+            continue;
+        }
+        let rel = match &strip {
+            Some(root) => match p.strip_prefix(root) {
+                Ok(r) => r.to_path_buf(),
+                Err(_) => continue,
+            },
+            None => p,
+        };
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let out = target.join(&rel);
+        let t = e.header().entry_type();
+        if t.is_dir() {
+            std::fs::create_dir_all(&out)?;
+        } else if t.is_file() {
+            if let Some(par) = out.parent() {
+                std::fs::create_dir_all(par)?;
+            }
+            let mut o = File::create(&out).with_context(|| format!("Cannot write {}", out.display()))?;
+            std::io::copy(&mut e, &mut o)?;
+        } // links and specials are skipped (none in the Windows builds)
+    }
+    Ok(())
+}
+
 /// Extract a zip into `target`. If every entry shares one top folder (e.g. `nginx-1.28.0/`),
 /// that folder is stripped so `target` holds the contents directly.
 pub fn extract_zip(zip_path: &Path, target: &Path) -> Result<()> {
@@ -116,6 +183,33 @@ mod tests {
         assert_eq!(common_root(&b), None);
         let c: Vec<PathBuf> = ["a/x", "b/y"].iter().map(PathBuf::from).collect();
         assert_eq!(common_root(&c), None);
+    }
+
+    #[test]
+    fn targz_strips_root() {
+        let dir = std::env::temp_dir().join(format!("rgn-tgz-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tp = dir.join("cpython-3.13.1+1-x86_64-pc-windows-msvc-install_only.tar.gz");
+        {
+            let gz = flate2::write::GzEncoder::new(File::create(&tp).unwrap(), flate2::Compression::fast());
+            let mut b = tar::Builder::new(gz);
+            for (name, data) in [("python/python.exe", b"x".as_slice()), ("python/Lib/os.py", b"y".as_slice())] {
+                let mut h = tar::Header::new_gnu();
+                h.set_size(data.len() as u64);
+                h.set_mode(0o644);
+                h.set_cksum();
+                b.append_data(&mut h, name, data).unwrap();
+            }
+            b.into_inner().unwrap().finish().unwrap();
+        }
+        let out = dir.join("out");
+        extract_archive(&tp, &out).unwrap();
+        assert!(out.join("python.exe").is_file());
+        assert!(out.join("Lib/os.py").is_file());
+        assert_eq!(strip_archive_ext("a-1.2.tar.gz"), "a-1.2");
+        assert!(is_archive("X.ZIP") && !is_archive("setup.exe"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

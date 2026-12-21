@@ -46,7 +46,7 @@ enum Cmd {
     Config { group: String },
     /// Select a version: rgn use php php-8.3.20
     Use { kind: String, version: String },
-    /// Create a project: rgn new laravel blog | filament | wordpress | symfony | go | blank
+    /// Create a project: rgn new laravel blog | filament | wordpress | symfony | go | python | blank
     New {
         template: String,
         name: String,
@@ -68,6 +68,8 @@ enum Cmd {
     TrustCa,
     /// Add bin\shims to the user PATH
     PathAdd,
+    /// Open a database GUI: rgn open heidisql | dbeaver | pgadmin
+    Open { tool: String },
     /// Let your Windows user edit the hosts file (one UAC prompt, then never again)
     HostsGrant,
     /// (internal) write the hosts file - invoked elevated
@@ -243,7 +245,7 @@ fn main() -> Result<()> {
         }
         Cmd::New { template, name, db } => {
             let engine = quickapp::DbEngine::parse(&db).ok_or_else(|| anyhow::anyhow!("--db auto | mariadb | postgres | none"))?;
-            let tpl = quickapp::Template::parse(&template).ok_or_else(|| anyhow::anyhow!("Template: laravel | filament | wordpress | symfony | go | blank"))?;
+            let tpl = quickapp::Template::parse(&template).ok_or_else(|| anyhow::anyhow!("Template: laravel | filament | wordpress | symfony | go | python | blank"))?;
             let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let d2 = done.clone();
             let c2 = core.clone();
@@ -270,6 +272,10 @@ fn main() -> Result<()> {
             rustagon::ssl::ensure_ca(&core.paths.ssl())?;
             rustagon::platform::trust_ca(&rustagon::ssl::files(&core.paths.ssl()).ca_cert)?;
             println!("OK: Root CA trusted");
+        }
+        Cmd::Open { tool } => {
+            core.open_tool(&tool.to_lowercase())?;
+            println!("OK: started {tool}");
         }
         Cmd::HostsGrant => {
             rustagon::platform::grant_hosts_write()?;

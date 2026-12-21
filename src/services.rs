@@ -439,7 +439,9 @@ pub fn prepare(core: &Core, group: &str) -> Result<Vec<ServiceSpec>> {
                 if app.cmd.trim_start().starts_with("go ") && core.find_exe("go", "go").is_none() {
                     bail!("{} is a Go app but Go is not installed (Packages tab > Go)", site.domain);
                 }
-                let mut sp = shell_spec(&format!("app-{}", crate::vhost::slug(&site.name)), "apps", &app.cmd);
+                // {port} in cmd = the assigned port (also in the PORT environment variable)
+                let cmd = app.cmd.replace("{port}", &app.port.to_string());
+                let mut sp = shell_spec(&format!("app-{}", crate::vhost::slug(&site.name)), "apps", &cmd);
                 sp.cwd = Some(site.dir.clone());
                 sp.env = vec![
                     ("PORT".into(), app.port.to_string()),

@@ -22,11 +22,12 @@ A local PHP development environment for **Windows**, written in **Rust**: a Lara
 | Auto Virtual Hosts `*.test` | Each folder in `www\` becomes `<name>.test`; `public\` is detected |
 | Automatic SSL | Private Root CA + one certificate for every domain, re-issued when sites change |
 | Hosts file | Updated automatically (UAC prompt when admin rights are needed) |
-| Quick App | Laravel, **Laravel + Filament**, WordPress, Symfony, Blank (creates DB + vhost) |
+| Quick App | Laravel, **Laravel + Filament**, WordPress, Symfony, Go, **Python (blank + .venv)**, Blank (creates DB + vhost) |
 | Terminal with tools on PATH | Windows Terminal/cmd with php, composer, go, node, mariadb/psql clients, git |
 | Add to system PATH | Through `bin\shims` (php.cmd, composer.cmd...), always pointing at the selected version |
 | - | **Go**: toolchain from go.dev + Go apps served at `https://<name>.test` (reverse proxy, auto `go run`) |
-| HeidiSQL | Available in Packages; the Database button opens Adminer when HeidiSQL is missing |
+| - | **Python**: portable CPython (python-build-standalone) + **uv**; Python apps served at `https://<name>.test` |
+| HeidiSQL | Available in Packages, with **DBeaver** and **pgAdmin 4** (all portable); the Database button lists them (and Adminer) |
 | Installer | NSIS: VC++ runtime, starter pack download, PATH, shortcuts, start with Windows |
 | Quick add (`usr/packages.conf`) | Quick add any version from a URL, local zip or folder (GUI + `rgn add`), remembered in `catalog.toml` |
 | Procfile | `[[process]]` in `rustagon.toml` (queue workers, vite, schedulers...) |
@@ -73,7 +74,8 @@ Stop Laragon/XAMPP before you Start, or ports 80/443/3306 will be busy.
 
 Quick lists (Packages tab, or `rgn list`), refreshed from the official sources at start: PHP (4 newest branches),
 Nginx stable/mainline, FrankenPHP (3 recent releases, with their embedded PHP), MariaDB 10.11/11.4/11.8, Redis (2 recent), Go and Node.js LTS (2 each), **PostgreSQL 16, 17, 18, 19** (EDB zip binaries, latest patch
-release is looked up when you click Install), Redis, Mailpit, Node.js LTS, Go, Git, HeidiSQL, Composer, Adminer.
+release is looked up when you click Install), Redis, Mailpit, Node.js LTS, Go, **Python (2 newest) + uv**, Git,
+HeidiSQL, **DBeaver**, **pgAdmin 4**, Composer, Adminer. Quick add also accepts `.tar.gz` archives.
 Several versions of the same thing can be installed side by side; pick the active one in the dropdown.
 
 **Add your own version** (like Laragon): Packages > *Add your own version*: choose **what** it is (php, nginx,
@@ -164,6 +166,9 @@ tool caches and global installs into it for services, apps, Quick App and the Te
 | Go | `GOPATH=data\go`, `GOMODCACHE=data\go\pkg\mod`, `GOCACHE=tmp\go-build`, `GOENV=etc\go\env` |
 | Composer | `COMPOSER_HOME=data\composer`, `COMPOSER_CACHE_DIR=tmp\composer-cache` |
 | npm / yarn | `npm_config_cache=tmp\npm-cache`, `npm_config_prefix=data\npm` (global installs), `YARN_CACHE_FOLDER` |
+| Python / pip | `PIP_CACHE_DIR=tmp\pip-cache`, `PYTHONUSERBASE=data\python` (`pip install --user`) |
+| uv | `UV_CACHE_DIR=tmp\uv-cache`, `UV_TOOL_DIR=data\uv\tools`, `UV_TOOL_BIN_DIR=data\uv\bin`; uses Rustagon's Python only (`UV_PYTHON_PREFERENCE=only-system`, `UV_PYTHON_DOWNLOADS=never`) |
+| DBeaver / pgAdmin | workspace `data\dbeaver` (when opened from Rustagon), `data\pgadmin` (`config_local.py`) |
 
 What still touches Windows, and how to avoid it:
 - **hosts file**: needed for `*.test` (only a marked block is edited; it is removed when there are no sites)
@@ -212,6 +217,9 @@ rgn up web mariadb postgres     # only some services
 rgn db mariadb shop             # create a database (or: postgres)
 rgn new filament erp --db postgres   # Quick App (db: auto, mariadb, postgres, none)
 rgn new go hello                # Go app -> https://hello.test
+rgn new python api              # Python project with .venv (set cmd in .rustagon.toml)
+rgn open dbeaver                # heidisql | dbeaver | pgadmin
+rgn hosts-grant                 # one UAC prompt, then no more prompts when the hosts file changes
 rgn ext on redis                # enable a PHP extension
 rgn status | rgn sync | rgn config web | rgn eject <site> | rgn trust-ca | rgn path-add
 ```
@@ -257,6 +265,39 @@ port = 8200      # fixed port instead of the automatic one
 ```
 The same file works for any other app server (e.g. `cmd = "npm run start"` for Node), and `root = "dist"` sets a custom document root for PHP/static sites.
 
+## Python
+
+Install **Python** (2 newest versions in the quick list; complete builds from
+[python-build-standalone](https://github.com/astral-sh/python-build-standalone): pip, venv, tkinter) and **uv**
+from the Packages tab (`rgn install python uv`). `python`, `pythonw`, `pip`, `uv`, `uvx` are in `bin\shims`
+and on the Terminal PATH; the active version is chosen in the Dashboard's *Runtimes* row.
+
+**Python apps as sites:** Quick App > **Python (blank + .venv)** (or `rgn new python api`) creates
+`www\api\` with a `.venv` (made by `uv venv` with Rustagon's Python) and a `.rustagon.toml` with example
+commands. Install your framework and uncomment one `cmd`:
+```text
+cd www\api
+uv pip install fastapi uvicorn
+```
+```toml
+cmd = "uv run uvicorn main:app --reload --port {port}"
+```
+Rustagon runs the command (`{port}` is replaced, `PORT` is also set), and `https://api.test` is proxied to it
+by Nginx / FrankenPHP, exactly like Go apps. Logs: `logs\app-api.log`.
+
+**Frappe / ERPNext** need Linux (bench is Unix-only): run them in WSL2, not in Rustagon.
+
+## Database GUIs
+
+| Tool | Notes |
+|---|---|
+| HeidiSQL | MariaDB + PostgreSQL (Rustagon copies `libpq.dll` next to it) |
+| DBeaver CE | Official zip with Java included; opened with `-data data\dbeaver` |
+| pgAdmin 4 | No portable zip exists: Rustagon downloads the installer and **unpacks** it with innoextract (no install, no registry), then writes `config_local.py` so its data stays in `data\pgadmin`. If a future installer cannot be unpacked, install pgAdmin normally once and use Quick add > pgadmin > Folder |
+| Adminer | In the browser: `http://localhost/adminer/` |
+
+The Dashboard's **Database** button opens the only installed tool, or shows a menu when there are several.
+
 ## Laravel / Filament
 
 Quick App (Sites tab or `rgn new laravel|filament <name> --db postgres|mariadb`) creates the project, the database
@@ -276,7 +317,7 @@ OPcache is on by default (tab PHP has a switch); code changes are still picked u
 3. **Git for Windows** (or MinGit from the Packages tab)
 4. **Node.js LTS** (Packages tab) for Vite/Tailwind in Laravel/Filament
 5. **Windows Terminal**: the Terminal button uses it when present
-6. **HeidiSQL or DBeaver** for databases (HeidiSQL is in the Packages tab). For PostgreSQL, HeidiSQL needs
+6. **HeidiSQL, DBeaver or pgAdmin** for databases (all in the Packages tab). For PostgreSQL, HeidiSQL needs
    `libpq.dll` in its folder: Rustagon copies it from your installed PostgreSQL automatically; then pick
    **libpq.dll** in HeidiSQL's *Library* drop-down.
 7. **Xdebug**: download the matching `php_xdebug.dll` (NTS, x64) from xdebug.org, copy it to `bin\php\<version>\ext\`, then add `zend_extension=xdebug` and `xdebug.mode=debug` to php.ini
@@ -286,7 +327,8 @@ OPcache is on by default (tab PHP has a switch); code changes are still picked u
 ```text
 C:\Rustagon\
   rustagon.exe  rgn.exe  rustagon.toml (settings)  catalog.toml (package catalog)
-  bin\php\php-8.4.x\  bin\nginx\nginx-1.x\  bin\go\go-1.x\  bin\mariadb\...  bin\shims\
+  bin\php\php-8.4.x\  bin\nginx\nginx-1.x\  bin\go\go-1.x\  bin\python\python-3.x\  bin\uv\
+  bin\dbeaver\  bin\pgadmin\  bin\mariadb\...  bin\shims\
   etc\nginx|frankenphp|mariadb|redis|ssl|apps\   <- generated
   www\                                           <- your projects
   data\mariadb|postgresql-<major>|redis|mailpit\   <- data

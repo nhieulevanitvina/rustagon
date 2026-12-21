@@ -28,6 +28,9 @@ pub enum Source {
     NodeLts,
     /// Latest stable Go release (go.dev/dl/?mode=json)
     GoLatest,
+    /// Newest patch of a Python minor (e.g. "3.13") from astral-sh/python-build-standalone:
+    /// a complete, relocatable CPython (pip, venv, tkinter) - unzip and run.
+    PythonStandalone { minor: String },
 }
 
 fn default_pick() -> String {
@@ -99,6 +102,9 @@ impl Catalog {
                 },
             )
         };
+        let python = |minor: &str| {
+            e(&format!("python-{minor}"), "python", &format!("Python {minor}"), Source::PythonStandalone { minor: minor.into() })
+        };
         let mut packages = vec![
             php("8.6"),
             php("8.5"),
@@ -138,6 +144,12 @@ impl Catalog {
             }),
             e("nodejs-lts", "nodejs", "Node.js LTS", Source::NodeLts),
             e("go", "go", "Go (latest stable)", Source::GoLatest),
+            python("3.14"),
+            python("3.13"),
+            e("uv", "uv", "uv (fast Python package & venv manager)", Source::GithubLatest {
+                repo: "astral-sh/uv".into(),
+                asset: r"^uv-x86_64-pc-windows-msvc\.zip$".into(),
+            }),
             e("git", "git", "MinGit (minimal Git)", Source::GithubLatest {
                 repo: "git-for-windows/git".into(),
                 asset: r"^MinGit-[\d.]+-64-bit\.zip$".into(),
@@ -146,7 +158,25 @@ impl Catalog {
                 repo: "HeidiSQL/HeidiSQL".into(),
                 asset: r"(?i)64.*portable.*\.zip$".into(),
             }),
+            e("dbeaver", "dbeaver", "DBeaver CE (database GUI, Java included)", Source::GithubLatest {
+                repo: "dbeaver/dbeaver".into(),
+                asset: r"(?i)^dbeaver-ce-[\d.]+-(windows-x86_64|win32\.win32\.x86_64)\.zip$".into(),
+            }),
+            e("innoextract", "innoextract", "innoextract (unpacks installers - used for pgAdmin)", Source::GithubLatest {
+                repo: "dscharrer/innoextract".into(),
+                asset: r"(?i)^innoextract-[\d.]+-windows\.zip$".into(),
+            }),
         ];
+        // pgAdmin has no portable zip: Rustagon downloads the installer and unpacks it with
+        // innoextract (nothing is installed in Windows)
+        let mut pga = e("pgadmin", "pgadmin", "pgAdmin 4 (PostgreSQL GUI, unpacked portable)", Source::Scrape {
+            page: "https://ftp.postgresql.org/pub/pgadmin/pgadmin4/".into(),
+            pattern: r#"href="v(\d+\.\d+)/""#.into(),
+            url: "https://ftp.postgresql.org/pub/pgadmin/pgadmin4/v{v}/windows/pgadmin4-{v}-x64.exe".into(),
+            pick: "max".into(),
+        });
+        pga.single_file = Some(PGADMIN_SETUP.into());
+        packages.push(pga);
         let mut single = |id: &str, kind: &str, label: &str, source: Source, file: &str| {
             let mut x = e(id, kind, label, source);
             x.single_file = Some(file.into());
@@ -227,6 +257,9 @@ impl Catalog {
         self.packages.iter().find(|p| p.id == id)
     }
 }
+
+/// File name the pgAdmin installer is saved as before it is unpacked
+pub const PGADMIN_SETUP: &str = "pgadmin4-setup.exe";
 
 /// How many versions the quick lists show
 const QUICK_PHP: usize = 4;
@@ -329,7 +362,7 @@ const USER_HEADER: &str = r#"# rustagon-catalog: v2
 # Your own packages (Quick add). Built-in packages are always available;
 # an entry here with the same id replaces the built-in one.
 #
-# Source types: url | php_release | github_latest | scrape | node_lts | go_latest
+# Source types: url | php_release | github_latest | scrape | node_lts | go_latest | python_standalone
 # Example - an old PHP from the archive:
 #
 # [[package]]
@@ -368,7 +401,16 @@ pub fn http() -> Result<reqwest::blocking::Client> {
 }
 
 fn get_text(url: &str) -> Result<String> {
-    let r = http()?.get(url).send().with_context(|| format!("Cannot connect to {url}"))?;
+    let mut req = http()?.get(url);
+    // optional token (CI, or users who hit GitHub's 60 requests/hour limit)
+    if url.starts_with("https://api.github.com/") {
+        if let Ok(t) = std::env::var("GITHUB_TOKEN") {
+            if !t.trim().is_empty() {
+                req = req.bearer_auth(t.trim());
+            }
+        }
+    }
+    let r = req.send().with_context(|| format!("Cannot connect to {url}"))?;
     if !r.status().is_success() {
         bail!("{url} returned HTTP {}", r.status());
     }
@@ -451,7 +493,60 @@ pub fn resolve(entry: &Entry) -> Result<Resolved> {
             let json: serde_json::Value = serde_json::from_str(&get_text("https://go.dev/dl/?mode=json")?)?;
             resolve_go_json(&json)
         }
+        Source::PythonStandalone { minor } => resolve_python_json(&python_release()?, minor),
     }
+}
+
+const PYTHON_REPO: &str = "astral-sh/python-build-standalone";
+
+/// The latest python-build-standalone release (one release holds every Python version).
+fn python_release() -> Result<serde_json::Value> {
+    Ok(serde_json::from_str(&get_text(&format!("https://api.github.com/repos/{PYTHON_REPO}/releases/latest"))?)?)
+}
+
+/// (version, url, sha256) of the Windows x64 "install_only" builds (not stripped, not freethreaded)
+fn python_assets(json: &serde_json::Value) -> Vec<(String, String, Option<String>)> {
+    let re = Regex::new(r"^cpython-(\d+\.\d+\.\d+)\+\d+-x86_64-pc-windows-msvc-install_only\.tar\.gz$").unwrap();
+    json["assets"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| {
+                    let v = re.captures(x["name"].as_str()?)?.get(1)?.as_str().to_string();
+                    let sha = x["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).map(str::to_string);
+                    Some((v, x["browser_download_url"].as_str()?.to_string(), sha))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn resolve_python_json(json: &serde_json::Value, minor: &str) -> Result<Resolved> {
+    python_assets(json)
+        .into_iter()
+        .filter(|(v, _, _)| v.starts_with(&format!("{minor}.")))
+        .max_by(|a, b| version_key(&a.0).cmp(&version_key(&b.0)))
+        .map(|(version, url, sha256)| Resolved { url, version, sha256 })
+        .ok_or_else(|| anyhow!("No Windows x64 build of Python {minor} in the latest {PYTHON_REPO} release"))
+}
+
+/// Quick list: the newest Python minors (e.g. 3.14, 3.13).
+pub fn python_recent(count: usize) -> Result<Vec<Entry>> {
+    let json = python_release()?;
+    let mut minors: Vec<String> = vec![];
+    let mut all: Vec<String> = python_assets(&json).into_iter().map(|a| a.0).collect();
+    all.sort_by(|a, b| version_key(b).cmp(&version_key(a)));
+    for v in all {
+        let m = v.rsplitn(2, '.').nth(1).unwrap_or(&v).to_string();
+        if !minors.contains(&m) {
+            minors.push(m);
+        }
+    }
+    Ok(minors
+        .into_iter()
+        .take(count)
+        .map(|m| e(&format!("python-{m}"), "python", &format!("Python {m}"), Source::PythonStandalone { minor: m }))
+        .collect())
 }
 
 fn clean_version(v: &str) -> String {
@@ -571,6 +666,24 @@ mod tests {
         let v = pick_version(al, r"(?i)/download/(VS\d+/binaries/httpd-[\d.]+-\d+-win64-VS\d+)\.zip", "first").unwrap();
         assert_eq!(v, "VS18/binaries/httpd-2.4.71-261112-Win64-VS18");
         assert_eq!(clean_version(&v), "2.4.71");
+    }
+
+    #[test]
+    fn python_json() {
+        let j: serde_json::Value = serde_json::from_str(
+            r#"{"assets":[
+              {"name":"cpython-3.13.15+20260924-x86_64-pc-windows-msvc-install_only.tar.gz","browser_download_url":"u13","digest":"sha256:aa"},
+              {"name":"cpython-3.13.15+20260924-x86_64-pc-windows-msvc-install_only_stripped.tar.gz","browser_download_url":"s"},
+              {"name":"cpython-3.13.15+20260924-x86_64-pc-windows-msvc-freethreaded-install_only.tar.gz","browser_download_url":"f"},
+              {"name":"cpython-3.14.7+20260924-x86_64-pc-windows-msvc-install_only.tar.gz","browser_download_url":"u14"},
+              {"name":"cpython-3.14.7+20260924-x86_64-unknown-linux-gnu-install_only.tar.gz","browser_download_url":"l"},
+              {"name":"cpython-3.15.0a2+20260924-x86_64-pc-windows-msvc-install_only.tar.gz","browser_download_url":"a"}]}"#,
+        )
+        .unwrap();
+        let r = resolve_python_json(&j, "3.13").unwrap();
+        assert_eq!((r.url.as_str(), r.version.as_str(), r.sha256.as_deref()), ("u13", "3.13.15", Some("aa")));
+        assert_eq!(resolve_python_json(&j, "3.14").unwrap().url, "u14");
+        assert!(resolve_python_json(&j, "3.15").is_err()); // alphas are ignored
     }
 
     #[test]
